@@ -46,11 +46,11 @@ from .drawing import (
     draw_frame, draw_weather_frame, draw_screensaver_frame,
     draw_telegram_frame, draw_menu_frame, draw_username_frame,
     draw_shutdown_frame,
-    screensaver_random_pos, screensaver_reminder_pos, SCREENSAVER_BOTTOM_RESERVED,
-    _start_telegram_poller,
+    screensaver_random_pos, screensaver_reminder_pos, screensaver_bottom_reserved,
+    fit_screensaver_line, _start_telegram_poller,
 )
 from .audio import AudioPlayer
-from .reminders import reminder_text
+from .reminders import reminder_lines, reminders_version
 from .brightness import is_night, check_visibility, screensaver_color
 
 
@@ -143,8 +143,8 @@ def run_loop(opts: argparse.Namespace):
     spinner_phase: int = 0
     spinner_last_step: float = 0.0
     spinner_visible: bool = False
-    screensaver_reminder: Optional[str] = None       # active reminder line (None = none)
-    screensaver_reminder_xy: Optional[Tuple[int, int]] = None  # reminder line position
+    screensaver_reminders: List[Tuple[str, Tuple[int, int]]] = []  # (text, (x, y)) bottom rows
+    last_reminders_version: int = -1                 # redraw at once when a custom reminder changes
     force_reminder: str = str(getattr(opts, 'force_reminder', '') or '')  # debug override
     # Night dimming: lower hardware brightness between night_start and night_end.
     day_brightness: int = int(opts.brightness)
@@ -1444,22 +1444,28 @@ def run_loop(opts: argparse.Namespace):
             if screensaver_active:
                 now_txt_override = None if time_is_synchronized() else ("--:--" if ntp_wait_mode == 'strict' else None)
                 current_minute = now_txt_override or datetime.now().strftime('%H:%M')
-                if current_minute != last_rendered_minute:
+                rem_version = reminders_version()
+                if current_minute != last_rendered_minute or rem_version != last_reminders_version:
                     display_dirty = True
-                    # Pickup reminder (evening before / morning of). Re-evaluated every
-                    # minute so it appears and disappears on schedule; the clock and the
-                    # reminder both jump to a new spot, the reminder only horizontally.
-                    screensaver_reminder = force_reminder or reminder_text(datetime.now())
-                    reserved = SCREENSAVER_BOTTOM_RESERVED if screensaver_reminder else 0
+                    last_reminders_version = rem_version
+                    # Reminder rows (custom reminder from Telegram above, pickup reminder
+                    # at the bottom). Re-evaluated every minute so they appear and
+                    # disappear on schedule; the clock and the rows all jump to a new
+                    # spot, the rows only horizontally.
+                    lines = reminder_lines(datetime.now(), pickup_override=force_reminder or None)
+                    screensaver_reminders = []
+                    for row, text in enumerate(reversed(lines)):  # row 0 = bottom line
+                        text = fit_screensaver_line(renderer, text)
+                        screensaver_reminders.append((text, screensaver_reminder_pos(renderer, text, row)))
+                    reserved = screensaver_bottom_reserved(len(screensaver_reminders))
                     screensaver_pos = screensaver_random_pos(renderer, current_minute, bottom_reserved=reserved)
-                    screensaver_reminder_xy = screensaver_reminder_pos(renderer, screensaver_reminder) if screensaver_reminder else None
                 if display_dirty:
                     try:
                         ss_dim = screensaver_brightness_night if night_active else screensaver_brightness
                         offscreen = draw_screensaver_frame(offscreen, matrix, renderer, now_text=now_txt_override, pos=screensaver_pos, dim=ss_dim,
-                                                           reminder_text=screensaver_reminder, reminder_pos=screensaver_reminder_xy)
+                                                           reminders=screensaver_reminders)
                         print(f"[screensaver] drew {current_minute} at {screensaver_pos}"
-                              + (f" reminder '{screensaver_reminder}' at {screensaver_reminder_xy}" if screensaver_reminder else ''), file=sys.stderr)
+                              + (f" reminders {screensaver_reminders}" if screensaver_reminders else ''), file=sys.stderr)
                     except Exception as _ss_err:  # noqa: BLE001
                         import traceback
                         print(f"[screensaver] draw error: {_ss_err}", file=sys.stderr)

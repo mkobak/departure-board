@@ -277,6 +277,14 @@ each minute and the clock stays clear of it. The schedule lives in
 Edit the constants there to change days, hours or the cardboard anchor date. To check the
 layout at any time of day run with `--force-reminder "Reminder: Cardboard" --screensaver-timeout 6`.
 
+**Custom reminders via Telegram.** Text the bot `!reminder <hours> <text>`, e.g.
+`!reminder 12 take breakfast`, and the screensaver shows `Reminder: Take breakfast` for the
+next 12 hours. A new command replaces the previous reminder; `!reminder delete` removes it.
+The bot replies with what was set and until when. When a pickup reminder is also active the
+custom line goes on the row above it, otherwise it takes the bottom row. Lines too wide for
+the panel drop the `Reminder:` prefix. The reminder is stored in `.custom_reminder.json` so
+it survives a service restart. These commands are not shown as messages on the board.
+
 **Night dimming.** Between `--night-start` and `--night-end` (default 21:00-06:00) the panel
 switches to `--night-brightness` and the screensaver to `--screensaver-brightness-night`.
 The switch is logged as `[brightness] night mode on/off` in the journal.

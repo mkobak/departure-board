@@ -17,6 +17,7 @@ from .font import ADV_WIDTH, BITMAP, CHAR_H, CHAR_SPACING, CHAR_W, DESCENDERS, L
 from .constants import BOARD_MARGIN, DEST_MINS_GAP, LINE_ID_DEST_GAP, RIGHT_MARGIN
 from .renderer import Renderer, make_draw_helpers
 from .weather import ICON_SIZE, WEATHER_ICONS, WeatherData, precip_summary
+from .reminders import handle_reminder_command
 
 
 def _overlay_audio_warning(off, renderer: Renderer) -> None:
@@ -325,9 +326,38 @@ def draw_weather_frame(off, matrix, renderer: Renderer, header_text: str, weathe
     return matrix.SwapOnVSync(off)
 
 
-# Vertical band at the bottom of the screensaver reserved for the reminder line:
-# glyph height + 2px descender + 4px gap so the clock never touches it.
-SCREENSAVER_BOTTOM_RESERVED = CHAR_H + 2 + 4
+# Reminder rows at the bottom of the screensaver: row 0 is the bottom text row,
+# row 1 the one above it, and so on. Each row has 2px descender room.
+SCREENSAVER_REMINDER_PITCH = CHAR_H + 3
+SCREENSAVER_SIDE_MARGIN = 3
+
+
+def screensaver_bottom_reserved(n_lines: int) -> int:
+    """Rows at the bottom the clock must keep clear for ``n_lines`` reminder rows
+    (glyph height + 2px descender + 4px gap, plus one pitch per extra row)."""
+    if n_lines <= 0:
+        return 0
+    return CHAR_H + 2 + 4 + (n_lines - 1) * SCREENSAVER_REMINDER_PITCH
+
+
+def fit_screensaver_line(renderer: Renderer, text: str) -> str:
+    """Make a reminder line fit the panel width: keep it as is if it fits, else drop
+    the "Reminder: " prefix, else truncate."""
+    max_w = renderer.cols - 2 * SCREENSAVER_SIDE_MARGIN
+    if renderer.measure(text) <= max_w:
+        return text
+    prefix = "Reminder: "
+    if text.startswith(prefix) and renderer.measure(text[len(prefix):]) <= max_w:
+        return text[len(prefix):]
+    out = []
+    w = 0
+    for ch in text:
+        add = renderer.glyph_width(ch) + (CHAR_SPACING if out else 0)
+        if w + add > max_w:
+            break
+        out.append(ch)
+        w += add
+    return ''.join(out)
 
 
 def screensaver_random_pos(renderer: Renderer, now_txt: str, bottom_reserved: int = 0) -> Tuple[int, int]:
@@ -344,22 +374,22 @@ def screensaver_random_pos(renderer: Renderer, now_txt: str, bottom_reserved: in
     return (random.randint(min_x, max_x), random.randint(min_y, max_y))
 
 
-def screensaver_reminder_pos(renderer: Renderer, text: str) -> Tuple[int, int]:
-    """Position for the reminder line: fixed bottom text row, random horizontal offset.
-
-    y leaves room for a 2px descender (e.g. the 'p' in Compost) inside the 1px board border.
+def screensaver_reminder_pos(renderer: Renderer, text: str, row: int = 0) -> Tuple[int, int]:
+    """Position for a reminder line: fixed text row (0 = bottom, 1 = above it, ...),
+    random horizontal offset. The bottom row leaves room for a 2px descender (e.g. the
+    'p' in Compost) inside the 1px board border.
     """
     text_w = renderer.measure(text)
-    min_x = 3
-    max_x = max(min_x, renderer.cols - text_w - 3)
-    y = renderer.rows - CHAR_H - 2 - BOARD_MARGIN - 1
+    min_x = SCREENSAVER_SIDE_MARGIN
+    max_x = max(min_x, renderer.cols - text_w - SCREENSAVER_SIDE_MARGIN)
+    y = renderer.rows - CHAR_H - 2 - BOARD_MARGIN - 1 - row * SCREENSAVER_REMINDER_PITCH
     return (random.randint(min_x, max_x), max(0, y))
 
 
 def draw_screensaver_frame(off, matrix, renderer: Renderer, now_text: Optional[str] = None, pos: Optional[Tuple[int, int]] = None, dim: int = 60,
-                           reminder_text: Optional[str] = None, reminder_pos: Optional[Tuple[int, int]] = None):
+                           reminders: Optional[List[Tuple[str, Tuple[int, int]]]] = None):
     """Draw a minimal screensaver: the current time at the given position (or centered),
-    plus an optional reminder line (e.g. "Reminder: Compost") at reminder_pos.
+    plus optional reminder lines as (text, (x, y)) pairs (e.g. "Reminder: Compost").
 
     dim: apparent brightness 0-100 as an absolute fraction of the panel's full output.
          Pixel values are divided by the *current* hardware brightness so the screensaver
@@ -406,13 +436,8 @@ def draw_screensaver_frame(off, matrix, renderer: Renderer, now_text: Optional[s
 
     draw_text(x, y, now_txt)
 
-    if reminder_text:
-        rtxt = _normalize_for_display(reminder_text)
-        if reminder_pos is not None:
-            rx, ry = reminder_pos
-        else:
-            rx, ry = screensaver_reminder_pos(r, rtxt)
-        draw_text(rx, ry, rtxt)
+    for rtxt, (rx, ry) in (reminders or []):
+        draw_text(rx, ry, _normalize_for_display(rtxt))
 
     return matrix.SwapOnVSync(off)
 
@@ -646,6 +671,17 @@ def _start_telegram_poller(token: str, allowed_chat_ids: str, msg_queue: 'queue.
                     print(f'[telegram] ignoring message from chat {chat_id}', file=sys.stderr)
                     continue
                 print(f'[telegram] message from {chat_id}: {text!r}', file=sys.stderr)
+                # "!reminder ..." commands set/clear the custom screensaver reminder and
+                # are answered here instead of being shown on the board.
+                reply = handle_reminder_command(text)
+                if reply is not None:
+                    print(f'[telegram] reminder command -> {reply!r}', file=sys.stderr)
+                    try:
+                        requests.post(f'{base_url}/sendMessage',
+                                      json={'chat_id': chat_id, 'text': reply}, timeout=10)
+                    except Exception as se:  # noqa: BLE001
+                        print(f'[telegram] reply failed: {se}', file=sys.stderr)
+                    continue
                 try:
                     msg_queue.put_nowait(text)
                 except queue.Full:
