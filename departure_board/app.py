@@ -51,7 +51,7 @@ from .drawing import (
 )
 from .audio import AudioPlayer
 from .reminders import reminder_lines, reminders_version
-from .brightness import is_night, check_visibility, screensaver_color
+from .brightness import is_night, check_visibility, screensaver_color, darkest_amber, darkest_red, pwm_level
 
 
 def run_loop(opts: argparse.Namespace):
@@ -156,6 +156,15 @@ def run_loop(opts: argparse.Namespace):
     screensaver_brightness_night: int = int(_sbn if _sbn is not None else screensaver_brightness)
     night_active: bool = is_night(datetime.now(), night_start, night_end)
     last_night_check: float = 0.0
+    # Dark mode (screensaver only): darkest possible colours, reminders in pure red, and a
+    # deeper PWM bit depth so the smallest brightness step itself gets smaller.
+    dark_start: int = int(getattr(opts, 'dark_start', 22))
+    dark_end: int = int(getattr(opts, 'dark_end', 6))
+    base_pwm_bits: int = int(getattr(opts, 'pwm_bits', None) or 11)
+    dark_pwm_bits: int = max(base_pwm_bits, int(getattr(opts, 'dark_pwm_bits', 0) or 0))
+    dark_active: bool = is_night(datetime.now(), dark_start, dark_end)
+    pwm_bits_target: int = base_pwm_bits
+    pwm_bits_swaps_left: int = 0   # SetPWMBits only touches the on-screen buffer: apply on consecutive frames
 
     # Game system state
     game_mode: str = "normal"  # "normal" | "username" | "menu" | "pregame" | "snake" | "breakout"
@@ -1012,6 +1021,12 @@ def run_loop(opts: argparse.Namespace):
             print(f"[brightness] failed to set night brightness: {e}", file=sys.stderr)
     print(f"[brightness] night mode {'on' if night_active else 'off'} at startup "
           f"(hw={matrix.brightness}, window {night_start:02d}:00-{night_end:02d}:00)", file=sys.stderr)
+    if dark_start != dark_end:
+        _dc = darkest_amber(night_brightness, dark_pwm_bits)
+        _dr = darkest_red(night_brightness, dark_pwm_bits)
+        print(f"[brightness] dark screensaver {dark_start:02d}:00-{dark_end:02d}:00 at pwm-bits {dark_pwm_bits}: "
+              f"clock {_dc} -> levels ({pwm_level(_dc[0], night_brightness, dark_pwm_bits)},{pwm_level(_dc[1], night_brightness, dark_pwm_bits)}), "
+              f"reminders {_dr} -> level {pwm_level(_dr[0], night_brightness, dark_pwm_bits)} (of 2047)", file=sys.stderr)
 
     # Rotary encoder integration (post-matrix init if not early) ----------------------
     if _HAVE_ENCODER and RotaryEncoder is not None and not getattr(opts, 'no_encoder', False) and not encoder_started_early:
@@ -1306,6 +1321,7 @@ def run_loop(opts: argparse.Namespace):
             # redraw whenever it changes (every draw function does Fill+SetPixel).
             if now - last_night_check >= 1.0:
                 last_night_check = now
+                dark_active = is_night(datetime.now(), dark_start, dark_end)
                 want_night = is_night(datetime.now(), night_start, night_end)
                 if want_night != night_active:
                     night_active = want_night
@@ -1317,6 +1333,23 @@ def run_loop(opts: argparse.Namespace):
                     display_dirty = True
                     last_rendered_minute = ''
                     print(f"[brightness] night mode {'on' if night_active else 'off'} (hw={target})", file=sys.stderr)
+            # --- PWM bit depth: deeper during the dark screensaver, base otherwise ---
+            want_bits = dark_pwm_bits if (screensaver_active and dark_active and telegram_msg is None) else base_pwm_bits
+            if want_bits != pwm_bits_target:
+                pwm_bits_target = want_bits
+                pwm_bits_swaps_left = 3
+                print(f"[brightness] pwm-bits -> {want_bits}", file=sys.stderr)
+            if pwm_bits_swaps_left > 0:
+                # Applies to the buffer currently on screen; the frame drawn below swaps the
+                # other one in, so repeating this on the next frames covers both buffers.
+                try:
+                    matrix.pwmBits = pwm_bits_target
+                except Exception as e:  # noqa: BLE001
+                    print(f"[brightness] failed to set pwm bits {pwm_bits_target}: {e}", file=sys.stderr)
+                    pwm_bits_swaps_left = 0
+                else:
+                    pwm_bits_swaps_left -= 1
+                    display_dirty = True
             # --- Telegram queue drain (needed by both menu and normal modes) ---
             try:
                 while True:
@@ -1462,8 +1495,14 @@ def run_loop(opts: argparse.Namespace):
                 if display_dirty:
                     try:
                         ss_dim = screensaver_brightness_night if night_active else screensaver_brightness
+                        if dark_active:
+                            hw_now = int(getattr(matrix, 'brightness', night_brightness))
+                            ss_clock = darkest_amber(hw_now, pwm_bits_target)
+                            ss_rem = darkest_red(hw_now, pwm_bits_target)
+                        else:
+                            ss_clock = ss_rem = None
                         offscreen = draw_screensaver_frame(offscreen, matrix, renderer, now_text=now_txt_override, pos=screensaver_pos, dim=ss_dim,
-                                                           reminders=screensaver_reminders)
+                                                           reminders=screensaver_reminders, clock_color=ss_clock, reminder_color=ss_rem)
                         print(f"[screensaver] drew {current_minute} at {screensaver_pos}"
                               + (f" reminders {screensaver_reminders}" if screensaver_reminders else ''), file=sys.stderr)
                     except Exception as _ss_err:  # noqa: BLE001
@@ -1731,6 +1770,14 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                    help='Screensaver brightness during night hours (default: same as --screensaver-brightness)')
     p.add_argument('--force-reminder', default='',
                    help='Debug: always show this text as the screensaver reminder line, e.g. "Reminder: Compost"')
+    # Dark screensaver options (on top of night dimming)
+    p.add_argument('--dark-start', type=int, default=22,
+                   help='Hour (0-23) when the dark screensaver mode begins (darkest colours, red reminders). Default 22.')
+    p.add_argument('--dark-end', type=int, default=6,
+                   help='Hour (0-23) when the dark screensaver mode ends. Default 6. Set start == end to disable.')
+    p.add_argument('--dark-pwm-bits', type=int, default=9,
+                   help='PWM bit depth used while the dark screensaver is shown (must exceed --pwm-bits to matter; '
+                        'each extra bit halves the smallest brightness step and costs ~10 Hz refresh). Default 9, 0 = off.')
     # Night dimming options
     p.add_argument('--night-brightness', type=int, default=None,
                    help='Hardware panel brightness during night hours (0-100, default: same as --brightness)')

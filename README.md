@@ -289,6 +289,17 @@ it survives a service restart. These commands are not shown as messages on the b
 switches to `--night-brightness` and the screensaver to `--screensaver-brightness-night`.
 The switch is logged as `[brightness] night mode on/off` in the journal.
 
+**Dark screensaver mode (default 22:00-06:00).** On top of night dimming, the screensaver
+switches to the darkest colours the panel can physically show: the clock in the dimmest amber
+(red at 2 PWM steps, green at 1) and reminders in the dimmest pure red (1 step). During this
+window the PWM bit depth is raised at runtime to `--dark-pwm-bits` (default 9 vs the service's
+7), which makes the smallest step 4x smaller; the depth returns to normal on wake or when a
+Telegram message is shown. Each extra bit halves the step and costs roughly 10 Hz of refresh;
+the panel must still respond to the shorter pulses (200 ns at 9 bits with `--pwm-lsb-ns 50`),
+so if the dark clock is invisible lower `--dark-pwm-bits` to 8. The startup line
+`[brightness] dark screensaver ...` prints the resulting colours and levels. Flags:
+`--dark-start`, `--dark-end` (start == end disables), `--dark-pwm-bits` (0 = keep depth).
+
 **Why very low values show nothing.** The LED library maps each colour channel through a
 CIE1931 curve to an 11-bit PWM level, and `--pwm-bits N` discards the lowest `11-N` bits.
 With `--pwm-bits 7` any level below 16/2047 renders as OFF: at amber the green channel dies

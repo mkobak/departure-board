@@ -75,6 +75,30 @@ def check_visibility(label: str, color: Tuple[int, int, int], brightness: int,
     return ok
 
 
+def pwm_quantum(pwm_bits: int) -> int:
+    """Smallest non-zero PWM level at this bit depth (11-bit scale)."""
+    return 1 << max(0, K_BIT_PLANES - max(1, min(K_BIT_PLANES, int(pwm_bits))))
+
+
+def darkest_channel(brightness: int, pwm_bits: int, quanta: int = 1) -> int:
+    """Smallest 8-bit channel value that still lights at ``quanta`` PWM steps."""
+    target = quanta * pwm_quantum(pwm_bits)
+    for c in range(1, 256):
+        if pwm_level(c, brightness, pwm_bits) >= target:
+            return c
+    return 255
+
+
+def darkest_amber(brightness: int, pwm_bits: int) -> Tuple[int, int, int]:
+    """Dimmest amber the panel can show: red at 2 steps, green at 1 step (2:1)."""
+    return (darkest_channel(brightness, pwm_bits, 2), darkest_channel(brightness, pwm_bits, 1), 0)
+
+
+def darkest_red(brightness: int, pwm_bits: int) -> Tuple[int, int, int]:
+    """Dimmest pure red the panel can show (one PWM step)."""
+    return (darkest_channel(brightness, pwm_bits, 1), 0, 0)
+
+
 def screensaver_color(dim: int, hw_brightness: int) -> Tuple[int, int, int]:
     """Amber colour the screensaver draws for ``dim`` at the given hw brightness.
 

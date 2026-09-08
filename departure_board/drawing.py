@@ -387,9 +387,14 @@ def screensaver_reminder_pos(renderer: Renderer, text: str, row: int = 0) -> Tup
 
 
 def draw_screensaver_frame(off, matrix, renderer: Renderer, now_text: Optional[str] = None, pos: Optional[Tuple[int, int]] = None, dim: int = 60,
-                           reminders: Optional[List[Tuple[str, Tuple[int, int]]]] = None):
+                           reminders: Optional[List[Tuple[str, Tuple[int, int]]]] = None,
+                           clock_color: Optional[Tuple[int, int, int]] = None,
+                           reminder_color: Optional[Tuple[int, int, int]] = None):
     """Draw a minimal screensaver: the current time at the given position (or centered),
     plus optional reminder lines as (text, (x, y)) pairs (e.g. "Reminder: Compost").
+
+    clock_color / reminder_color: explicit RGB overrides (used by the night dark mode);
+    when None both use the amber derived from ``dim``.
 
     dim: apparent brightness 0-100 as an absolute fraction of the panel's full output.
          Pixel values are divided by the *current* hardware brightness so the screensaver
@@ -411,13 +416,15 @@ def draw_screensaver_frame(off, matrix, renderer: Renderer, now_text: Optional[s
     def glyph_width(ch: str) -> int:
         return r.glyph_width(ch)
 
+    color = list(clock_color if clock_color is not None else amber)
+
     def draw_glyph(x: int, y: int, ch: str) -> None:
         bmp = BITMAP.get(ch, BITMAP[' '])
         whole_offset = 2 if ch in DESCENDERS else (1 if ch == ',' else 0)
         for dy, brow in enumerate(bmp):
             for dx, bit in enumerate(brow[:glyph_width(ch)]):
                 if bit:
-                    off.SetPixel(x + dx, y + dy + whole_offset, *amber)
+                    off.SetPixel(x + dx, y + dy + whole_offset, *color)
 
     if pos is not None:
         x, y = pos
@@ -436,6 +443,7 @@ def draw_screensaver_frame(off, matrix, renderer: Renderer, now_text: Optional[s
 
     draw_text(x, y, now_txt)
 
+    color[:] = reminder_color if reminder_color is not None else (clock_color if clock_color is not None else amber)
     for rtxt, (rx, ry) in (reminders or []):
         draw_text(rx, ry, _normalize_for_display(rtxt))
 
