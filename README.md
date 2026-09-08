@@ -296,7 +296,9 @@ window the PWM bit depth is raised at runtime to `--dark-pwm-bits` (default 9 vs
 7), which makes the smallest step 4x smaller; the depth returns to normal on wake or when a
 Telegram message is shown. Each extra bit halves the step and costs roughly 10 Hz of refresh;
 the panel must still respond to the shorter pulses (200 ns at 9 bits with `--pwm-lsb-ns 50`),
-so if the dark clock is invisible lower `--dark-pwm-bits` to 8. The startup line
+so if the dark clock is invisible lower `--dark-pwm-bits`. At 9 bits (200 ns steps) this
+panel showed ghosting one row above dim red pixels, so the service uses 8 (400 ns steps:
+reminders at level 8, clock at 16/8, still 6x darker reminders than the 7-bit floor). The startup line
 `[brightness] dark screensaver ...` prints the resulting colours and levels. Flags:
 `--dark-start`, `--dark-end` (start == end disables), `--dark-pwm-bits` (0 = keep depth).
 
@@ -409,6 +411,15 @@ python tools/panel_test_fill.py --help   # Test panel with solid color fill
 | Text truncated too much | Panel size or chain mismatch | Adjust `--cols`/`--rows`/`--chain`/`--parallel` |
 | ImportError rgbmatrix | Binding not installed in venv | Rebuild with venv python & reinstall |
 | API errors / 429 | Too many requests | Increase `--refresh` interval (>=30s) |
+
+**Software vs hardware OE pulsing (random bright rows).** With `--gpio-mapping adafruit-hat`
+the output-enable line is GPIO 4, which the library cannot drive from the PWM hardware, so every
+OE pulse is a software busy-wait. Any interrupt landing inside that wait leaves the row lit
+longer: a random row flashes brighter for an instant (most visible in the dark screensaver) and
+very short pulses are imprecise. The library's fix is the Adafruit HAT PWM mod: solder a jumper
+from GPIO 4 to GPIO 18 on the HAT and run with `--gpio-mapping adafruit-hat-pwm`, after which
+pulses are hardware-timed and immune to interrupts. This is the only real cure for the flashes
+and for the residual periodic dips.
 
 **Refresh rate and flicker (Pi Zero 2 W, 128x64 panel).** The library doubles the OE pulse
 across all 11 internal bit planes starting from `--pwm-lsb-ns`, and `--pwm-bits N` only drops
