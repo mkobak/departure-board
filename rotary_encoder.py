@@ -68,6 +68,7 @@ class RotaryEncoder:
         debug: bool = False,
         steps_per_detent: Optional[int] = None,  # If None, auto: 1 when directionless, else 4
         directionless: bool = True,  # Default to directionless so CLK-only works out-of-the-box
+        decoder: str = 'quadrature',  # 'quadrature' (state machine, robust) or 'edge' (legacy CLK-edge + DT sample)
     ) -> None:
         self.pin_clk = pin_clk
         self.pin_dt = pin_dt
@@ -85,6 +86,13 @@ class RotaryEncoder:
         self._debug = debug
         # Mode
         self._directionless = bool(directionless or self.pin_dt is None)
+        # Decoder (directional polling mode only). 'quadrature' tracks the full 2-bit
+        # CLK/DT state and emits one detent when the knob settles back into a rest
+        # state, with the direction given by the sign of the transitions seen in that
+        # cycle. Contact bounce and missed transitions cancel out instead of producing
+        # steps in the wrong direction (the failure mode of the 'edge' decoder, which
+        # samples DT at every CLK rising edge, including bounce edges).
+        self._decoder = 'edge' if (self._directionless or decoder == 'edge') else 'quadrature'
 
         # Movement accumulation (for detent filtering)
         if steps_per_detent is None:
@@ -93,6 +101,13 @@ class RotaryEncoder:
         else:
             self._steps_per_detent = max(1, steps_per_detent)
         self._movement: int = 0
+        # Quadrature decoder: which 2-bit states count as detent rest positions.
+        # 4 steps/detent (KY-040 style): only the state read at startup (normally 11).
+        # 2 steps/detent: both 00 and 11 are rest states.
+        self._quad_acc: int = 0
+        self._quad_rest_states = {0, 3} if (self._decoder == 'quadrature' and steps_per_detent == 2) else None
+        if self._decoder == 'quadrature' and (steps_per_detent is None or steps_per_detent not in (2, 4)):
+            self._steps_per_detent = 4
 
         # Quadrature decoding state (kept for potential future full-table usage)
         self._last_state: Optional[int] = None  # 2-bit state: (clk<<1)|dt
@@ -131,6 +146,8 @@ class RotaryEncoder:
             self._last_clk_state = clk0
             self._last_state = (clk0 << 1) | (dt0 & 1)
             self._last_clk_level = clk0
+            if self._quad_rest_states is None:
+                self._quad_rest_states = {self._last_state}
             if self._debug:
                 uid = getattr(os, 'getuid', lambda: 'n/a')()
                 gid = getattr(os, 'getgid', lambda: 'n/a')()
@@ -177,13 +194,25 @@ class RotaryEncoder:
                     sw_raw_change_t = time.time()
                     sw_debounced = 1
                     sw_last_debounced = 1
+                    quad = (self._decoder == 'quadrature')
+                    poll_sleep = 0.001 if quad else 0.002
                     while self._running:
                         try:
                             clk_state = GPIO.input(self.pin_clk)  # type: ignore[attr-defined]
+                            if quad:
+                                dt_state = GPIO.input(self.pin_dt)  # type: ignore[attr-defined]
+                                delta = self._quad_feed((clk_state << 1) | (dt_state & 1))
+                                if delta and self.on_rotate and not self._button_down:
+                                    try:
+                                        if self._debug:
+                                            print(f"[RotaryEncoder] detent {delta}")
+                                        self.on_rotate(delta)
+                                    except Exception:  # noqa: BLE001
+                                        pass
                             # Rising-edge-of-CLK decoding to suppress single-line noise
                             if self._last_clk_level is None:
                                 self._last_clk_level = clk_state
-                            if clk_state != self._last_clk_level:
+                            if not quad and clk_state != self._last_clk_level:
                                 # Edge detected
                                 now_t = time.time()
                                 rising = (self._last_clk_level == 0 and clk_state == 1)
@@ -250,7 +279,7 @@ class RotaryEncoder:
                                         except Exception:  # noqa: BLE001
                                             pass
                                 sw_last_debounced = sw_debounced
-                            time.sleep(0.002)
+                            time.sleep(poll_sleep)
                         except Exception:
                             time.sleep(0.01)
                 self._running = True  # mark before starting thread
@@ -300,6 +329,37 @@ class RotaryEncoder:
         except Exception:
             raise
         # _running is already set True in the branches above
+
+    def _quad_feed(self, state: int) -> int:
+        """Feed one sampled 2-bit state ((clk << 1) | dt) into the quadrature decoder.
+
+        Returns +1/-1 when a detent completes, else 0. Pure function of the decoder
+        state so it can be unit-tested without GPIO.
+        """
+        last = self._last_state
+        self._last_state = state
+        if last is None or state == last:
+            return 0
+        step = self._TRANSITIONS.get((last, state))
+        if step is None:
+            # Both lines changed between two polls (missed transition or noise):
+            # no direction information, keep the accumulated sum.
+            return 0
+        self._quad_acc += step
+        rest = self._quad_rest_states or {3}
+        if state in rest:
+            acc = self._quad_acc
+            self._quad_acc = 0
+            # A detent is a full cycle (4 transitions) or half cycle (2); require at
+            # least 2 consistent transitions so a wiggle back to rest emits nothing.
+            # Sign matches the legacy edge decoder (DT low at CLK rising edge = +1,
+            # i.e. the 00 -> 10 transition, which is -1 in the table above), so the
+            # app's clockwise/counter-clockwise mapping is unchanged.
+            if acc >= 2:
+                return -1
+            if acc <= -2:
+                return +1
+        return 0
 
     def is_button_down(self) -> bool:
         """Return True while the button is physically held down (debounced)."""

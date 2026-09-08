@@ -174,6 +174,19 @@ A rotary encoder can cycle among predefined stops. Each detent advances to the n
 button press toggles the departure page. Double-click enters the game menu.
 **Long-press (~3 seconds) triggers a clean shutdown** — see the section below.
 
+### Decoding
+
+Rotation is decoded from both CLK and DT with a quadrature state machine (`--enc-decoder
+quadrature`, the default): every valid single-bit transition adds +1 or -1, and one detent is
+emitted when the knob settles back into a rest state, with the direction taken from the sign
+of that sum. Contact bounce (transitions that go back and forth) and missed transitions during
+a fast spin therefore cancel out instead of producing a step in the wrong direction, which is
+what the older `edge` decoder did: it counted every CLK rising edge and sampled DT at that
+instant, so a bounce on the falling side of CLK registered as a reversed step. Use
+`--enc-steps-per-detent 4` (default) for encoders with one detent per full cycle (KY-040 style)
+or `2` for a detent every half cycle. The polling loop runs at 1 ms; if a very fast flick drops
+a detent that is a missed count, never a wrong direction.
+
 ## Safe Shutdown (Long-Press)
 
 Hold the encoder button for ~3 seconds to cleanly power off the Pi. After about

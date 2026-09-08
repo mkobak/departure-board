@@ -237,7 +237,7 @@ def run_loop(opts: argparse.Namespace):
     # How many consecutive opposite-direction pulses force a direction flip even
     # inside the fast-spin window. 1 would be too jumpy (single noise pulse
     # reverses); 2 catches a real reversal after one confirming pulse.
-    BREAKOUT_REVERSE_CONFIRM_PULSES: int = 2
+    BREAKOUT_REVERSE_CONFIRM_PULSES: int = 1  # quadrature decoder is bounce-free: trust reversals at once
 
     # Telegram message overlay
     telegram_queue: queue.Queue = queue.Queue(maxsize=10)
@@ -936,6 +936,7 @@ def run_loop(opts: argparse.Namespace):
                 debug=opts.encoder_debug,
                 steps_per_detent=max(1, int(getattr(opts, 'enc_steps_per_detent', 2))),
                 directionless=False,
+                decoder=getattr(opts, 'enc_decoder', 'quadrature'),
             )
             encoder.start()
             encoder_started_early = True
@@ -1055,6 +1056,7 @@ def run_loop(opts: argparse.Namespace):
                     debug=opts.encoder_debug,
                     steps_per_detent=max(1, int(getattr(opts, 'enc_steps_per_detent', 2))),
                     directionless=False,
+                    decoder=getattr(opts, 'enc_decoder', 'quadrature'),
                 )
                 encoder.start()
                 print("Rotary encoder active (events or polling)", file=sys.stderr)
@@ -1749,6 +1751,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument('--enc-dt', type=int, default=9, help='Rotary encoder DT (B) GPIO (BCM numbering)')
     p.add_argument('--enc-sw', type=int, default=11, help='Rotary encoder switch GPIO (BCM numbering)')
     p.add_argument('--enc-poll', action='store_true', help='Force polling mode instead of interrupt events')
+    p.add_argument('--enc-decoder', choices=['quadrature', 'edge'], default='quadrature',
+                   help="Rotation decoder (polling mode): 'quadrature' = full CLK/DT state machine, immune to "
+                        "contact bounce (default); 'edge' = legacy CLK-rising-edge + DT sample")
     p.add_argument('--encoder-early', action='store_true', help='Initialize rotary encoder before RGBMatrix (try if normal init fails)')
     p.add_argument('--encoder-delay', type=float, default=0.0, help='Delay seconds before encoder init (early or delayed)')
     p.add_argument('--encoder-debug', action='store_true', help='Verbose encoder debug messages')
@@ -1757,7 +1762,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument('--rotate-min-interval', type=float, default=0.08,
                    help='Minimum seconds between accepted detents (debounce at app level)')
     p.add_argument('--enc-steps-per-detent', type=int, default=1,
-                   help='Steps per detent: 1 for directionless (CLK only), 2/4 if using full quadrature')
+                   help='Quadrature decoder: 4 = one detent per full CLK/DT cycle (KY-040 style, default), '
+                        '2 = encoders with a detent every half cycle. Edge decoder: CLK rising edges per detent (usually 1).')
     p.add_argument('--ntp-wait-mode', choices=['auto','strict','skip'], default='auto',
                    help="Time sync strategy at boot: 'auto' (default) trusts RTC or plausible clock, 'strict' waits for NTP, 'skip' never waits")
     # Screensaver options
