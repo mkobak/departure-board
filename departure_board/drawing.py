@@ -212,7 +212,11 @@ def draw_frame(off, matrix, renderer: Renderer, rows: List[Dict[str, Any]], head
 # 3 px left, 2 px right/bottom, and 2 blank rows under the header rule.
 WEATHER_PAGES = 5
 W_AMBER = (255, 140, 0)
-W_DIM = (200, 82, 0)          # labels, axes: redder and dimmer than W_AMBER; green kept at 2 PWM steps at night (no flicker)
+# Labels / axes: redder and dimmer than W_AMBER. Separate day and night values because
+# the panel runs at different brightness: by day the label needs a bigger gap to the main
+# orange, at night it must stay bright enough (green at 2 PWM steps, below that it flickers).
+W_DIM_DAY = (180, 65, 0)
+W_DIM_NIGHT = (220, 90, 0)
 W_WHITE = (165, 165, 165)
 W_RAIN = (0, 190, 210)        # bars of light rain (under 0.5 mm/h), cyan to stand apart
 W_RAIN_HEAVY = (30, 80, 255)  # rain amounts (text) and bars of 0.5 mm/h and more
@@ -227,9 +231,10 @@ W_DAY_NAMES = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
 class _WeatherPainter:
     """Coloured text/pixel helpers for the weather pages."""
 
-    def __init__(self, off, renderer: Renderer):
+    def __init__(self, off, renderer: Renderer, night: bool = False):
         self.off = off
         self.r = renderer
+        self.dim = W_DIM_NIGHT if night else W_DIM_DAY
 
     def px(self, x: int, y: int, col: Tuple[int, int, int]) -> None:
         if 0 <= x < self.r.cols and 0 <= y < self.r.rows:
@@ -292,16 +297,18 @@ def _num_or_dash(v: Optional[int]) -> str:
 
 
 def draw_weather_frame(off, matrix, renderer: Renderer, header_text: str, weather: Optional[WeatherData], now_text: Optional[str] = None, audio_warning: bool = False,
-                       loading_phase: Optional[int] = None, page: int = 0, now: Optional[datetime] = None):
+                       loading_phase: Optional[int] = None, page: int = 0, now: Optional[datetime] = None,
+                       night: bool = False):
     """Draw one of the WEATHER_PAGES weather pages for a city.
 
     loading_phase: when not None, draw only the header and a loading spinner
                    (this animation step) instead of the weather content.
     page:          0 now, 1 details, 2 rain next 12 h, 3 temperature next 12 h, 4 next 5 days.
+    night:         night brightness is active (picks the label colour).
     """
     off.Fill(0, 0, 0)
     r = renderer
-    p = _WeatherPainter(off, r)
+    p = _WeatherPainter(off, r, night)
     now = now or datetime.now()
     page = page % WEATHER_PAGES
 
@@ -319,7 +326,7 @@ def draw_weather_frame(off, matrix, renderer: Renderer, header_text: str, weathe
     dots_x = time_x - 6 - (WEATHER_PAGES * 4 - 2)
     if loading_phase is None:
         for i in range(WEATHER_PAGES):
-            col = W_AMBER if i == page else W_DIM
+            col = W_AMBER if i == page else p.dim
             for dx in range(2):
                 for dy in range(2):
                     p.px(dots_x + i * 4 + dx, HEADER_Y + 3 + dy, col)
@@ -370,17 +377,17 @@ def _weather_page_now(p: _WeatherPainter, w: WeatherData, today: Dict[str, Any],
                                         ('Wind', wind_txt),
                                         ('Gust', _num_or_dash(w.get('gust'))))):
         y = TOP + i * (CHAR_H + 2)
-        p.text(rx, y, label, W_DIM)
+        p.text(rx, y, label, p.dim)
         p.rtext(X1, y, value, W_AMBER)
     # High / low under the icon, on the Gust row
     y = TOP + 2 * (CHAR_H + 2)
-    x = X0 + p.text(X0, y, 'H', W_DIM) + 2
+    x = X0 + p.text(X0, y, 'H', p.dim) + 2
     x += p.text(x, y, _deg(today.get('tmax')), W_HOT) + 6
-    x += p.text(x, y, 'L', W_DIM) + 2
+    x += p.text(x, y, 'L', p.dim) + 2
     p.text(x, y, _deg(today.get('tmin')), W_COLD)
     # Rain over the next 6 hours: total amount and the highest hourly chance
     y = TOP + 28
-    p.text(X0, y, 'Rain 6h', W_DIM)
+    p.text(X0, y, 'Rain 6h', p.dim)
     if hours:
         mm = sum(h[1] for h in hours)
         probs = [h[2] for h in hours if h[2] is not None]
@@ -394,7 +401,7 @@ def _weather_page_now(p: _WeatherPainter, w: WeatherData, today: Dict[str, Any],
         x0 = X0 + k * 21
         hgt = round((h[2] or 0) / 100 * 7)
         for x in range(x0, x0 + 18):
-            p.px(x, YMAX, W_DIM)
+            p.px(x, YMAX, p.dim)
             for yy in range(YMAX - hgt, YMAX):
                 p.px(x, yy, W_CHANCE)
 
@@ -402,10 +409,10 @@ def _weather_page_now(p: _WeatherPainter, w: WeatherData, today: Dict[str, Any],
 def _weather_page_details(p: _WeatherPainter, w: WeatherData, today: Dict[str, Any], X0: int, X1: int, TOP: int) -> None:
     def hhmm(t: Optional[datetime]) -> str:
         return t.strftime('%H:%M') if t else '--:--'
-    p.text(X0, TOP, 'Sun', W_DIM)
+    p.text(X0, TOP, 'Sun', p.dim)
     x = 27
     x += p.text(x, TOP, hhmm(today.get('sunrise')), W_SUN) + 3
-    x += p.text(x, TOP, '→', W_DIM) + 3
+    x += p.text(x, TOP, '→', p.dim) + 3
     p.text(x, TOP, hhmm(today.get('sunset')), W_SUN)
     rh = w.get('rh')
     sun_h = today.get('sunshine_h')
@@ -414,9 +421,9 @@ def _weather_page_details(p: _WeatherPainter, w: WeatherData, today: Dict[str, A
             (('Sunny', f"{sun_h:.1f}h" if sun_h is not None else '--'), ('Air', aqi_word(w.get('aqi'))))]
     for i, ((l1, v1), (l2, v2)) in enumerate(rows):
         y = TOP + 10 * (i + 1)
-        p.text(X0, y, l1, W_DIM)
+        p.text(X0, y, l1, p.dim)
         p.rtext(60, y, v1, W_AMBER)
-        p.text(68, y, l2, W_DIM)
+        p.text(68, y, l2, p.dim)
         p.rtext(X1, y, v2, W_AMBER)
 
 
@@ -430,28 +437,28 @@ def _hour_labels(p: _WeatherPainter, hours) -> None:
     for k, h in enumerate(hours):
         if h[0].hour % 3 == 0:
             lbl = f"{h[0].hour:02d}"
-            p.tiny(GRAPH_X0 + k * GRAPH_PITCH + 4 - p.tiny_w(lbl) // 2, GRAPH_LABEL_Y, lbl, W_DIM)
+            p.tiny(GRAPH_X0 + k * GRAPH_PITCH + 3 - (p.tiny_w(lbl) - 1) // 2, GRAPH_LABEL_Y, lbl, p.dim)
 
 
 def _weather_page_rain(p: _WeatherPainter, hours, X0: int, X1: int, TOP: int) -> None:
     tot = sum(h[1] for h in hours)
     probs = [h[2] for h in hours if h[2] is not None]
     x = X0 + p.text(X0, TOP, f"{tot:.1f}mm" if hours else '--', W_RAIN_HEAVY) + 4
-    p.text(x, TOP, '12h', W_DIM)
+    p.text(x, TOP, '12h', p.dim)
     if probs:
         x = p.rtext(X1, TOP, f"{round(max(probs))}%", W_CHANCE)
-        p.rtext(x - 5, TOP, 'max', W_DIM)
+        p.rtext(x - 5, TOP, 'max', p.dim)
     if not hours:
         return
     label_y, base = TOP + 10, TOP + 32       # scale label 25..29, bars up to 47, baseline 48, chance 50..54
     gtop = label_y + TINY_H // 2              # dotted scale line through the label's middle row (27)
-    # Scale: wettest hour rounded up to 0.5 mm, at least 1 mm (drizzle stays small)
-    mx = max(1.0, math.ceil(max(h[1] for h in hours) * 2) / 2)
-    lab = f"{mx:g}" if mx < 10 else f"{mx:.0f}"
+    # Scale: wettest hour rounded up to a whole mm, at least 1 mm (drizzle stays small)
+    mx = max(1, math.ceil(max(h[1] for h in hours)))
+    lab = str(mx)
     p.tiny(GRAPH_X0 - 2 - p.tiny_w(lab), label_y, lab, W_RAIN_HEAVY)
-    p.tiny(GRAPH_X0 - 2 - p.tiny_w('0'), base + 1 - TINY_H // 2, '0', W_DIM)   # centred on the baseline
+    p.tiny(GRAPH_X0 - 2 - p.tiny_w('0'), base + 1 - TINY_H // 2, '0', p.dim)   # centred on the baseline
     for x in range(GRAPH_X0, GRAPH_X0 + len(hours) * GRAPH_PITCH - 2, 2):
-        p.px(x, gtop, W_DIM)                 # dotted line at the scale value
+        p.px(x, gtop, p.dim)                 # dotted line at the scale value
     for k, (_, mm, prob, _) in enumerate(hours):
         x0 = GRAPH_X0 + k * GRAPH_PITCH
         hgt = round(min(mm, mx) / mx * (base - gtop))    # a bar at the scale value ends just under the line
@@ -461,21 +468,21 @@ def _weather_page_rain(p: _WeatherPainter, hours, X0: int, X1: int, TOP: int) ->
         for x in range(x0, x0 + 7):
             for y in range(base - hgt + 1, base + 1):
                 p.px(x, y, W_RAIN_HEAVY if mm >= 0.5 else W_RAIN)
-            p.px(x, base + 1, W_DIM)
+            p.px(x, base + 1, p.dim)
             for y in range(base + 8 - ph, base + 8):
                 p.px(x, y, W_CHANCE)
     _hour_labels(p, hours)
 
 
 def _weather_page_temp(p: _WeatherPainter, hours, days, X0: int, X1: int, TOP: int) -> None:
-    p.text(X0, TOP, 'Temp 12h', W_DIM)
+    p.text(X0, TOP, 'Temp 12h', p.dim)
     temps = [h[3] for h in hours if h[3] is not None]
     if not temps:
         return
     tmin, tmax = min(temps), max(temps)
     hi = _deg(round(tmax))
     x = p.rtext(X1, TOP, hi, W_HOT)
-    x = p.rtext(x - 5, TOP, '-', W_DIM)
+    x = p.rtext(x - 5, TOP, '-', p.dim)
     p.rtext(x - 5, TOP, _deg(round(tmin)), W_COLD)
     gtop, gbot = TOP + 12, TOP + 36          # dot centres 27..51
     span = max(3.0, tmax - tmin)
@@ -499,7 +506,7 @@ def _weather_page_temp(p: _WeatherPainter, hours, days, X0: int, X1: int, TOP: i
     for (xa, ya, _), (xb, yb, _) in zip(pts, pts[1:]):
         n = max(abs(xb - xa), abs(yb - ya), 1)
         for i in range(n + 1):
-            p.px(round(xa + (xb - xa) * i / n), round(ya + (yb - ya) * i / n), W_DIM)
+            p.px(round(xa + (xb - xa) * i / n), round(ya + (yb - ya) * i / n), p.dim)
     for x, y, t in pts:
         # cold blue -> amber -> hot red (a straight blue-red blend looks purple)
         f = max(0.0, min(1.0, (t - lo) / span))
@@ -521,7 +528,7 @@ def _weather_page_days(p: _WeatherPainter, days, X0: int, TOP: int) -> None:
         p.tiny(cx - p.tiny_w(lo) // 2, TOP + 35, lo, W_COLD)
         mm = d.get('mm') or 0.0
         s = f"{mm:.0f}mm" if mm >= 9.5 else (f"{mm:.1f}mm" if mm >= 0.05 else '0')
-        p.tiny(cx - p.tiny_w(s) // 2, TOP + 42, s, W_RAIN_HEAVY if mm >= 0.05 else W_DIM)
+        p.tiny(cx - p.tiny_w(s) // 2, TOP + 42, s, W_RAIN_HEAVY if mm >= 0.05 else p.dim)
 
 
 # Reminder rows at the bottom of the screensaver: row 0 is the bottom text row,

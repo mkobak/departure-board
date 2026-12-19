@@ -1700,7 +1700,7 @@ def run_loop(opts: argparse.Namespace):
             if display_dirty:
                 phase = spinner_phase if loading else None
                 if active_screen.get('type') == 'weather':
-                    offscreen = draw_weather_frame(offscreen, matrix, renderer, active_screen['header'], w_data, now_text=now_txt_override, audio_warning=_audio_warning_active(), loading_phase=phase, page=weather_page)
+                    offscreen = draw_weather_frame(offscreen, matrix, renderer, active_screen['header'], w_data, now_text=now_txt_override, audio_warning=_audio_warning_active(), loading_phase=phase, page=weather_page, night=night_active)
                 else:
                     offscreen = draw_frame(offscreen, matrix, renderer, departures, active_screen['header'], active_screen['city_ref'], now_text=now_txt_override, audio_warning=_audio_warning_active(), loading_phase=phase)
                 last_rendered_minute = current_minute
