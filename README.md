@@ -21,6 +21,7 @@ departure-board/
 ├── fetch_departures.py          # Transport API client
 ├── rotary_encoder.py            # Rotary encoder driver
 ├── demo_board.py                # Tkinter simulator (no Pi needed)
+├── locations.example.json       # Template for locations.json (your stops + weather cities, git-ignored)
 │
 ├── departure_board/             # Main application package
 │   ├── app.py                   # Event loop, CLI args, main()
@@ -31,6 +32,7 @@ departure-board/
 │   ├── reminders.py             # Pickup reminder schedule (compost/trash/cardboard)
 │   ├── brightness.py            # Night dimming schedule + LED visibility check
 │   ├── weather.py               # Open-Meteo weather integration
+│   ├── locations.py             # Loads stops / weather cities from locations.json
 │   ├── scores.py                # High score persistence
 │   └── games/
 │       ├── __init__.py          # Game registry
@@ -85,7 +87,7 @@ Test run:
 ```bash
 cd /home/<user>/departure-board
 sudo .venv/bin/python matrix_departure_board.py \
-    --stop "Basel, Aeschenplatz" --limit 4 --brightness 40 --gpio-mapping adafruit-hat
+    --limit 4 --brightness 40 --gpio-mapping adafruit-hat
 ```
 
 Stop with Ctrl+C.
@@ -146,7 +148,8 @@ sudo systemctl restart departure-board.service
 ## Command Line Options
 
 ```
---stop <name>          Origin stop/station (default: Basel, Aeschenplatz)
+--stop <name>          Stop to start on (default: first stop in locations.json)
+--locations <file>     Locations file (default: locations.json in the repo)
 --dest <name>          Optional exact destination filter
 --limit N              Number of departures (default 4)
 --refresh SEC          Refresh interval in seconds (default 30)
@@ -167,6 +170,38 @@ sudo systemctl restart departure-board.service
 
 Advanced tuning, encoder, screensaver, and Telegram options are available.
 Run `python matrix_departure_board.py --help` for the full list.
+
+## Locations (Stops and Weather Cities)
+
+The stops and weather cities are personal, so they live in `locations.json` in the repo
+root, which git ignores. Start from the template:
+
+```bash
+cp locations.example.json locations.json
+```
+
+```json
+{
+  "stops": [
+    {"stop": "Zürich, Central"},
+    {"stop": "Basel SBB", "header": "Basel → Zürich", "dest": "Zürich HB", "transport": ["train"]}
+  ],
+  "weather": [
+    {"name": "Zürich", "lat": 47.3769, "lon": 8.5417}
+  ]
+}
+```
+
+- `stop`: station name as transport.opendata.ch knows it.
+- `header` (optional): header text, default is the stop name.
+- `dest` (optional): only show departures ending at this station.
+- `transport` (optional): e.g. `["train"]`; default tram + train (everything with `--all`).
+- `name`, `lat`, `lon`: weather city label and coordinates (decimal degrees).
+
+Turning the encoder goes through all stops, then all weather cities, in file order. The
+board starts on the first stop (or `--stop`). Without `locations.json` it falls back to
+the example file and logs a warning; `--locations <file>` points to another file.
+Changes take effect after restarting the service.
 
 ## Rotary Encoder (Optional)
 
@@ -224,7 +259,7 @@ If you run the service as a user other than `mk`, edit the username in
 
 ```bash
 sudo .venv/bin/python matrix_departure_board.py \
-    --stop "Basel, Aeschenplatz" --enc-clk 10 --enc-dt 9 --enc-sw 11
+    --enc-clk 10 --enc-dt 9 --enc-sw 11
 ```
 
 ### Polling vs interrupts
@@ -248,13 +283,13 @@ departures (late night) the list is simply empty and is re-checked once per `--r
 
 Each stationboard row from transport.opendata.ch is ~7-8 KB of JSON (it carries the full
 pass list), so the board asks for only `2 * --limit + 4` rows per tram stop (~120 KB) and
-seven times that for the Basel -> Zürich screen, which filters by destination client-side.
+seven times that for screens with a destination filter, which is applied client-side.
 Both API clients keep one HTTPS connection alive across fetches to skip the TLS handshake.
 Server time is ~1.1 s per request regardless of size, so that is the floor.
 
 ## Weather Screens
 
-Two weather screens (Basel, Zürich) use Open-Meteo (no API key). Each has five pages;
+The weather screens (one per city in `locations.json`) use Open-Meteo (no API key). Each has five pages;
 a button press moves to the next one (the dots in the header show which). Turning the
 encoder, the screensaver, or a minute without input returns to page 1.
 

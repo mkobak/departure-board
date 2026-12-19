@@ -1,0 +1,79 @@
+"""Stops and weather locations shown on the board, read from a local JSON file.
+
+The real file (locations.json in the repo root) is git-ignored so personal
+locations stay out of the public repository; locations.example.json documents the
+format and is used when no local file exists.
+
+Format:
+{
+  "stops": [
+    {"stop": "Zürich, Central"},
+    {"stop": "Basel SBB", "header": "Basel → Zürich", "dest": "Zürich HB", "transport": ["train"]}
+  ],
+  "weather": [
+    {"name": "Zürich", "lat": 47.3769, "lon": 8.5417}
+  ]
+}
+stops:   "stop" is the transport.opendata.ch station name. Optional: "header" (text in
+         the header, default = stop), "dest" (only departures ending there),
+         "transport" (list such as ["tram", "train"]; default tram + train, all with --all).
+weather: "name" is shown in the header; "lat"/"lon" in decimal degrees.
+Screens appear in this order when turning the encoder: all stops, then all weather.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+REPO_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_PATH = REPO_DIR / 'locations.json'
+EXAMPLE_PATH = REPO_DIR / 'locations.example.json'
+
+
+def _stops(raw: Any) -> List[Dict[str, Any]]:
+    out = []
+    for i, s in enumerate(raw or []):
+        name = str((s or {}).get('stop') or '').strip()
+        if not name:
+            raise ValueError(f"stops[{i}] has no 'stop' name")
+        transport = s.get('transport')
+        out.append({
+            'stop': name,
+            'header': str(s.get('header') or name),
+            'dest': (str(s['dest']).strip() or None) if s.get('dest') else None,
+            'transport': [str(t) for t in transport] if isinstance(transport, list) else None,
+        })
+    return out
+
+
+def _weather(raw: Any) -> List[Dict[str, Any]]:
+    out = []
+    for i, w in enumerate(raw or []):
+        name = str((w or {}).get('name') or '').strip()
+        try:
+            lat, lon = float(w['lat']), float(w['lon'])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError(f"weather[{i}] needs numeric 'lat' and 'lon'") from None
+        if not name:
+            raise ValueError(f"weather[{i}] has no 'name'")
+        out.append({'name': name, 'lat': lat, 'lon': lon})
+    return out
+
+
+def load_locations(path: Optional[str] = None) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Path]:
+    """Return (stops, weather, file used). Falls back to the example file with a warning."""
+    p = Path(path).expanduser() if path else DEFAULT_PATH
+    if not p.exists():
+        if path:
+            raise FileNotFoundError(f"locations file not found: {p}")
+        print(f"[locations] {p.name} not found, using {EXAMPLE_PATH.name}. "
+              f"Copy it to {p.name} and put your own stops and cities there.", file=sys.stderr)
+        p = EXAMPLE_PATH
+    with open(p, encoding='utf-8') as f:
+        data = json.load(f)
+    stops, weather = _stops(data.get('stops')), _weather(data.get('weather'))
+    if not stops and not weather:
+        raise ValueError(f"{p} defines no stops and no weather locations")
+    return stops, weather, p

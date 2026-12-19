@@ -31,7 +31,8 @@ except Exception:  # noqa: BLE001
 from .font import CHAR_H, LINE_SPACING
 from .constants import BOARD_MARGIN, DEFAULT_COLS, DEFAULT_ROWS
 from .renderer import Renderer
-from .weather import WEATHER_CITIES, WeatherData, fetch_weather
+from .weather import WeatherData, fetch_weather
+from .locations import load_locations
 from .scores import load_high_scores, save_high_score
 from .usernames import load_usernames, save_username
 from .games import GAME_LIST
@@ -55,7 +56,12 @@ from .brightness import is_night, check_visibility, screensaver_color, darkest_a
 
 
 def run_loop(opts: argparse.Namespace):
+    stop_cfg, weather_cfg, loc_path = load_locations(getattr(opts, 'locations', None))
+    print(f"[locations] {len(stop_cfg)} stops, {len(weather_cfg)} weather locations from {loc_path}", file=sys.stderr)
+    if not opts.stop and stop_cfg:
+        opts.stop = stop_cfg[0]['stop']
     if not MATRIX_AVAILABLE:
+        opts.stop = opts.stop or fd.STOP
         print("rgbmatrix library not available. Falling back to plain text output (developer mode).", file=sys.stderr)
         while True:
             rows = fd.fetch_stationboard(opts.stop, opts.limit * 4, transportations=None if opts.all else ['tram','train'])
@@ -70,36 +76,29 @@ def run_loop(opts: argparse.Namespace):
             print('-' * 40)
             time.sleep(opts.refresh)
         return
-    # Build screen list (two existing tram stops + third: Basel SBB -> Zurich HB, trains only)
-    def _make_stop_screen(name: str) -> Dict[str, Any]:
+    # Build the screen list from the locations file: stops first, then weather
+    default_transport = None if opts.all else ['tram', 'train']
+
+    def _make_stop_screen(name: str, header: Optional[str] = None, dest: Optional[str] = None,
+                          transport: Optional[List[str]] = None) -> Dict[str, Any]:
         return {
             'origin': name,
-            'header': name,
+            'header': header or name,
             'city_ref': name,
-            'transportations': None if opts.all else ['tram','train'],
-            'dest_filter': None,
+            'transportations': transport if transport is not None else default_transport,
+            'dest_filter': dest,
         }
     screens: List[Dict[str, Any]] = []
-    default_stops = ["Basel, Aeschenplatz", "Basel, Denkmal"]
-    if opts.stop not in default_stops:
+    # A --stop that isn't in the locations file gets its own screen in front
+    if opts.stop and not any(sc['stop'] == opts.stop and not sc['dest'] for sc in stop_cfg):
         screens.append(_make_stop_screen(opts.stop))
-    for s in default_stops:
-        screens.append(_make_stop_screen(s))
-    # Third screen: trains Basel SBB -> Zurich HB only
-    screens.append({
-        'origin': 'Basel SBB',
-        'header': 'Basel \u2192 Z\u00fcrich',
-        'city_ref': 'Basel SBB',
-        'transportations': ['train'],
-        'dest_filter': 'Z\u00fcrich HB',
-    })
-
-    # Add two weather screens (Basel & Zurich)
-    for w in WEATHER_CITIES:
+    for sc in stop_cfg:
+        screens.append(_make_stop_screen(sc['stop'], sc['header'], sc['dest'], sc['transport']))
+    for w in weather_cfg:
         screens.append({
             'type': 'weather',
-            'header': w['header'],
-            'city': w['city'],
+            'header': w['name'],
+            'city': w['name'],
             'lat': w['lat'],
             'lon': w['lon'],
         })
@@ -107,7 +106,7 @@ def run_loop(opts: argparse.Namespace):
     # --- Simplified State Machine --------------------------------------------------
     # Initial active screen index (prefer the one matching --stop without dest filter)
     try:
-        current_index = next(i for i, sc in enumerate(screens) if sc['origin'] == opts.stop and sc['dest_filter'] is None)
+        current_index = next(i for i, sc in enumerate(screens) if sc.get('origin') == opts.stop and sc.get('dest_filter') is None)
     except StopIteration:
         current_index = 0
     active_screen = screens[current_index]
@@ -1126,9 +1125,9 @@ def run_loop(opts: argparse.Namespace):
     # Fetch helpers
     def fetch_rows(screen: Dict[str, Any], timeout: float = 10.0) -> List[Dict[str, Any]]:
         # Two pages of opts.limit rows plus a few spares. The transport filter is
-        # applied server-side, so tram stops need little over-fetch. The Zürich
-        # screen filters by destination client-side (~1 in 7 trains at Basel SBB
-        # goes to Zürich HB), so it needs a much larger window.
+        # applied server-side, so plain stops need little over-fetch. Screens with a
+        # destination filter filter client-side (often only ~1 in 7 departures
+        # matches), so they need a much larger window.
         base_fetch = opts.limit * 2 + 4
         fetch_size = max(base_fetch * 7, 56) if screen.get('dest_filter') else base_fetch
         # Use a short connect timeout and a moderate read timeout to avoid long stalls on boot
@@ -1725,7 +1724,8 @@ def run_loop(opts: argparse.Namespace):
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description='Show departures on RGB LED matrix')
-    p.add_argument('--stop', default=fd.STOP, help='Origin stop name')
+    p.add_argument('--stop', default=None, help='Stop to start on (default: first stop in the locations file)')
+    p.add_argument('--locations', default=None, help='Locations JSON file (default: locations.json in the repo, see locations.example.json)')
     p.add_argument('--dest', default='', help='Optional exact destination filter')
     p.add_argument('--limit', type=int, default=fd.LIMIT, help='Number of departures to display')
     p.add_argument('--refresh', type=int, default=30, help='Refresh interval seconds')

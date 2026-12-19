@@ -37,20 +37,7 @@ class WeatherData(Dict[str, Any]):
     pass
 
 
-WEATHER_CITIES = [
-    {
-        'city': 'Basel',
-        'lat': 47.5596,
-        'lon': 7.5886,
-        'header': 'Basel',
-    },
-    {
-        'city': 'Z\u00fcrich',
-        'lat': 47.3769,
-        'lon': 8.5417,
-        'header': 'Z\u00fcrich',
-    },
-]
+# The cities shown come from the locations file (see departure_board/locations.py).
 
 # One hour of the forecast: (start of the hour, rain in mm during that hour,
 # chance of rain in % during that hour (None if unknown), temperature at the start).

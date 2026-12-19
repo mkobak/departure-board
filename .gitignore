@@ -60,3 +60,6 @@ Icon?
 *.orig
 .custom_reminder.json
 
+# ---- Personal locations (see locations.example.json) ----
+locations.json
+

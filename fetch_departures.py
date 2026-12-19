@@ -28,7 +28,7 @@ API_URL = "https://transport.opendata.ch/v1/stationboard"
 
 # Predefined stop (can be station or stop name). Examples:
 #   "Zürich, Central" (tram hub) or "Zürich HB" (main station)
-STOP = "Basel, Aeschenplatz"
+STOP = "Zürich, Central"
 
 # Optional predefined destination filter. Set to a station name (e.g. "Zürich HB")
 # to only show direct departures ending there. Leave as None to show all.

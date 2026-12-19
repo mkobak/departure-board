@@ -1,0 +1,11 @@
+{
+  "stops": [
+    {"stop": "Zürich, Central"},
+    {"stop": "Basel, Marktplatz"},
+    {"stop": "Basel SBB", "header": "Basel → Zürich", "dest": "Zürich HB", "transport": ["train"]}
+  ],
+  "weather": [
+    {"name": "Basel", "lat": 47.5596, "lon": 7.5886},
+    {"name": "Zürich", "lat": 47.3769, "lon": 8.5417}
+  ]
+}

@@ -57,12 +57,19 @@ cp "$REPO_DIR/usb-rescan.service" /etc/systemd/system/usb-rescan.service
 systemctl daemon-reload
 systemctl enable usb-rescan.service
 
+# Personal stops / weather cities live in a git-ignored file; start from the example
+if [[ ! -f "$REPO_DIR/locations.json" ]]; then
+  cp "$REPO_DIR/locations.example.json" "$REPO_DIR/locations.json"
+  chown "$TARGET_USER:$TARGET_USER" "$REPO_DIR/locations.json" || true
+  echo "Created $REPO_DIR/locations.json from the example - edit it to set your stops and cities."
+fi
+
 # Copy systemd service unit
 cp "$REPO_DIR/$SERVICE_FILE" /etc/systemd/system/$SERVICE_FILE
 # Patch service ExecStart and paths for TARGET_USER
 sed -i "s|/home/pi/departure-board|$REPO_DIR|g" /etc/systemd/system/$SERVICE_FILE
 sed -i "s|/home/mk/departure-board|$REPO_DIR|g" /etc/systemd/system/$SERVICE_FILE || true
-sed -i "s|ExecStart=.*python3 .*matrix_departure_board.py|ExecStart=$VENV_DIR/bin/python $REPO_DIR/matrix_departure_board.py --stop 'Basel, Aeschenplatz' --limit 4 --brightness 40 --gpio-mapping adafruit-hat|" /etc/systemd/system/$SERVICE_FILE
+sed -i "s|ExecStart=.*python3 .*matrix_departure_board.py|ExecStart=$VENV_DIR/bin/python $REPO_DIR/matrix_departure_board.py --limit 4 --brightness 40 --gpio-mapping adafruit-hat|" /etc/systemd/system/$SERVICE_FILE
 sed -i "s|User=pi|User=$TARGET_USER|" /etc/systemd/system/$SERVICE_FILE || true
 sed -i "s|Group=pi|Group=$TARGET_USER|" /etc/systemd/system/$SERVICE_FILE || true
 systemctl daemon-reload

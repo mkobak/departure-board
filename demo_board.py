@@ -135,7 +135,7 @@ class DepartureBoard(tk.Canvas):
 
         # Prepare header content
         station_city = fd._station_city(origin)
-        # Expect origin like "Basel, Aeschenplatz"; want just stop (after first comma)
+        # Expect origin like "Zürich, Central"; want just stop (after first comma)
         if ',' in origin:
             parts = [p.strip() for p in origin.split(',')]
             if len(parts) >= 2:
@@ -354,7 +354,7 @@ class App(tk.Tk):
         frm = ttk.Frame(self)
         frm.pack(padx=8, pady=4, fill='x')
         ttk.Label(frm, text='Origin:').grid(row=0, column=0, sticky='w')
-        self.origin_var = tk.StringVar(value='Basel, Aeschenplatz')
+        self.origin_var = tk.StringVar(value=fd.STOP)
         self.dest_var = tk.StringVar(value='')  # optional destination filter
         origin_entry = ttk.Entry(frm, textvariable=self.origin_var, width=24)
         origin_entry.grid(row=0, column=1, sticky='we')
@@ -391,7 +391,7 @@ class App(tk.Tk):
         except ValueError:
             limit = 4
             self.limit_var.set('4')
-        origin = self.origin_var.get().strip() or 'Basel SBB'
+        origin = self.origin_var.get().strip() or fd.STOP
         dest_filter = self.dest_var.get().strip()
 
         def task():
