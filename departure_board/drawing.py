@@ -526,8 +526,9 @@ def _weather_page_days(p: _WeatherPainter, days, X0: int, TOP: int) -> None:
         hi, lo = _num_or_dash(d.get('tmax')), _num_or_dash(d.get('tmin'))
         p.tiny(cx - p.tiny_w(hi) // 2, TOP + 28, hi, W_HOT)
         p.tiny(cx - p.tiny_w(lo) // 2, TOP + 35, lo, W_COLD)
+        # whole mm; "<1mm" for a trace of rain, a dim "0" for a dry day
         mm = d.get('mm') or 0.0
-        s = f"{mm:.0f}mm" if mm >= 9.5 else (f"{mm:.1f}mm" if mm >= 0.05 else '0')
+        s = f"{int(mm + 0.5)}mm" if mm >= 0.5 else ('<1mm' if mm >= 0.05 else '0')
         p.tiny(cx - p.tiny_w(s) // 2, TOP + 42, s, W_RAIN_HEAVY if mm >= 0.05 else p.dim)
 
 

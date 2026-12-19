@@ -264,7 +264,7 @@ encoder, the screensaver, or a minute without input returns to page 1.
 | 2 Details | sunrise → sunset, humidity, dew point, pressure (hPa), today's max UV, hours of sunshine today, air quality (European AQI: good / fair / mid / poor / bad) |
 | 3 Rain 12h | hourly rain bars (the number on the left is the mm in one hour at the dotted line through it; a whole number, at least 1 mm so drizzle stays small) and the chance of rain as grey bars below |
 | 4 Temp 12h | hourly temperature curve; dotted vertical line at sunset (dark) / sunrise (yellow) |
-| 5 Next days | 5 days: icon, high, low, rain total |
+| 5 Next days | 5 days: icon, high, low, rain total in whole mm (`<1mm` = a trace, dim `0` = dry) |
 
 Colours: amber text, darker red-orange labels, blue rain amounts (cyan bars = under 0.5 mm/h), grey chance of rain, red/blue
 high/low, yellow sun times. The icons distinguish day and night (moon), drizzle,
