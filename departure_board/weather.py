@@ -1,26 +1,28 @@
-"""Weather integration using Open-Meteo (no API key needed)."""
+"""Weather integration using Open-Meteo (no API key needed).
+
+One forecast request per city returns everything the five weather pages need
+(current conditions, hourly rain/temperature, 6 days of daily values); the
+European air-quality index comes from a second, hourly-cached request.
+"""
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+import time
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
-# Precipitation summary line ("Rain from 13:45" etc.) --------------------------
-# A 15-minute slot counts as wet when ALL of these hold:
-#  - the slot itself has at least PRECIP_THRESHOLD_MM (0.1 mm is the model's smallest value),
-#  - the hour starting at that slot totals at least PRECIP_HOUR_MIN_MM (filters isolated
-#    0.1 mm traces and all-day drizzle that other services report as "no rain"; light
-#    rain of ~0.5 mm/h and up still passes),
-#  - the model's precipitation probability for the slot is at least PRECIP_MIN_PROBABILITY
-#    percent (skipped when the API returns no probability).
-PRECIP_THRESHOLD_MM = 0.1
-PRECIP_HOUR_MIN_MM = 0.3
-PRECIP_MIN_PROBABILITY = 35
-# From this hour on the summary looks at tomorrow instead of the rest of today.
-PRECIP_EVENING_HOUR = 20
+TZ = 'Europe/Zurich'
+# Today plus 5 days: page 5 shows 5 days, and the 12-hour graphs need tomorrow's
+# hours late in the evening.
+FORECAST_DAYS = 6
+# The air-quality index changes slowly; refetch at most hourly, keep using the
+# last value for up to AQI_KEEP_S when a refetch fails.
+AQI_MAX_AGE_S = 3600
+AQI_KEEP_S = 6 * 3600
 
 _SESSION: Optional["requests.Session"] = None
+_AQI_CACHE: Dict[Tuple[float, float], Tuple[float, Optional[int]]] = {}
 
 
 def _session() -> "requests.Session":
@@ -50,173 +52,414 @@ WEATHER_CITIES = [
     },
 ]
 
+# One hour of the forecast: (start of the hour, rain in mm during that hour,
+# chance of rain in % during that hour (None if unknown), temperature at the start).
+HourSlot = Tuple[datetime, float, Optional[float], Optional[float]]
 
-def _w_code_to_kind_desc(code: int) -> Dict[str, str]:
-    """Map Open-Meteo weather_code to a coarse kind and description.
-    Kinds: sunny, partly, cloudy, fog, rain, snow, thunder
-    """
-    # Ref: https://open-meteo.com/en/docs
-    if code in (0,):
-        return {'kind': 'sunny', 'desc': 'Sonnig'}
-    if code in (1, 2):
-        return {'kind': 'partly', 'desc': 'Wolkig'}
-    if code in (3,):
-        return {'kind': 'cloudy', 'desc': 'Bedeckt'}
+
+def weather_kind(code: int, is_day: bool = True) -> str:
+    """Map an Open-Meteo weather_code (WMO) to an icon name in WEATHER_ICONS."""
+    if code in (0, 1):                      # clear, mainly clear
+        return 'sunny' if is_day else 'moon'
+    if code == 2:                           # partly cloudy
+        return 'partly' if is_day else 'partly_night'
+    if code == 3:
+        return 'cloudy'
     if code in (45, 48):
-        return {'kind': 'fog', 'desc': 'Nebel'}
-    if code in (51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82):
-        return {'kind': 'rain', 'desc': 'Regen'}
+        return 'fog'
+    if code in (51, 53, 55):
+        return 'drizzle'
+    if code in (56, 57, 66, 67):            # freezing drizzle / freezing rain
+        return 'sleet'
+    if code in (61, 63, 65):
+        return 'rain'
+    if code in (80, 81, 82):                # rain showers (sun between them by day)
+        return 'showers' if is_day else 'rain'
     if code in (71, 73, 75, 77, 85, 86):
-        return {'kind': 'snow', 'desc': 'Schnee'}
+        return 'snow'
     if code in (95, 96, 99):
-        return {'kind': 'thunder', 'desc': 'Gewitter'}
-    return {'kind': 'cloudy', 'desc': 'Wetter'}
+        return 'thunder'
+    return 'cloudy'
 
 
-# Predefined 15x15 pixel icons (1 = lit, 0 = dark). Easy to edit.
-# Keys should match values from _w_code_to_kind_desc.kind
+# 15x15 pixel icons. '0' = off, other letters pick a colour from ICON_COLORS:
+# c = cloud, y = sun / lightning, m = moon, b = rain, w = snow.
 ICON_SIZE = 15
+ICON_COLORS: Dict[str, Tuple[int, int, int]] = {
+    'c': (170, 170, 170),
+    'y': (255, 210, 0),
+    'm': (255, 230, 140),
+    'b': (30, 110, 255),
+    'w': (230, 230, 230),
+}
 WEATHER_ICONS: Dict[str, List[str]] = {
-    'sunny': ["000000000000000","000000010000000","001000010000100","000100000001000","000000111000000","000001000100000","000010000010000","011010000010110","000010000010000","000001000100000","000000111000000","000100000001000","001000010000100","000000010000000","000000000000000"],
-    'partly': ["000000000000000","000000010000000","001000010000100","000100000001000","000000111000000","000001000100000","000010000010000","011010000111000","000010011000100","000001100001110","000001000010001","000101000000001","001000100000001","000000011111110","000000000000000"],
-    'cloudy': ["000000000000000","000000000000000","000001110000000","000010001100000","001100000010000","010000000111000","100000011000100","100001100001110","100010000010001","010010000010001","001110000000001","000010000000010","000001111111100","000000000000000","000000000000000"],
-    'fog': ["000000000000000","000000000000000","000000000000000","000011111111110","000000000000000","011111111111000","000000000000000","000111111111111","000000000000000","111111111110000","000000000000000","001111111111100","000000000000000","000000000000000","000000000000000"],
-    'rain': ["000001110000000","000010001100000","001100000010000","010000000111000","100000011000100","100001100001110","100010000010001","010010000010001","001110000000001","000010000000010","000001111111100","000000000000000","000100100100100","001001001001000","010010010010000"],
-    'snow': ["000001110000000","000010001100000","001100000010000","010000000111000","100000011000100","100001100001110","100010000010001","010010000010001","001110000000001","000010000000010","010001111111100","000000000000000","000100010000100","100000000100000","000001000000010"],
-    'thunder': ["000001110000000","000010001100000","001100000010000","010000000111000","100000011000110","100001100001001","010010000000001","001110000000001","000010000100010","000001101011100","000000010000000","000000111110000","000000000100000","000000001000000","000000010000000"],
+    'sunny': [
+        "000000000000000",
+        "0000000y0000000",
+        "00y0000y0000y00",
+        "000y0000000y000",
+        "000000yyy000000",
+        "00000y000y00000",
+        "0000y00000y0000",
+        "0yy0y00000y0yy0",
+        "0000y00000y0000",
+        "00000y000y00000",
+        "000000yyy000000",
+        "000y0000000y000",
+        "00y0000y0000y00",
+        "0000000y0000000",
+        "000000000000000",
+    ],
+    'moon': [
+        "000000000000000",
+        "000000000000000",
+        "00000mm00000000",
+        "0000mm000000000",
+        "000mmm000000000",
+        "000mmm000000000",
+        "000mmm000000000",
+        "00mmmm000000000",
+        "000mmmm00000000",
+        "000mmmmm0000000",
+        "000mmmmmm000000",
+        "0000mmmmmmmmm00",
+        "00000mmmmmmm000",
+        "00000000m000000",
+        "000000000000000",
+    ],
+    'partly': [
+        "000000000000000",
+        "0000000y0000000",
+        "00y0000y0000y00",
+        "000y0000000y000",
+        "000000yyy000000",
+        "00000y000y00000",
+        "0000y00000y0000",
+        "0yy0y0000ccc000",
+        "0000y00cc000c00",
+        "00000cc0000ccc0",
+        "00000c0000c000c",
+        "000y0c00000000c",
+        "00y000c0000000c",
+        "0000000ccccccc0",
+        "000000000000000",
+    ],
+    'partly_night': [
+        "000000000000000",
+        "000mm0000000000",
+        "00mm00000000000",
+        "0mmm00000000000",
+        "0mmm00000000000",
+        "0mmm00000000000",
+        "mmmm00000000000",
+        "0mmmm0000ccc000",
+        "0mmmmm0cc000c00",
+        "0mmmmcc0000ccc0",
+        "00mmmc0000c000c",
+        "000mmc00000000c",
+        "000000c0000000c",
+        "0000000ccccccc0",
+        "000000000000000",
+    ],
+    'cloudy': [
+        "000000000000000",
+        "000000000000000",
+        "00000ccc0000000",
+        "0000c000cc00000",
+        "00cc000000c0000",
+        "0c0000000ccc000",
+        "c000000cc000c00",
+        "c0000cc0000ccc0",
+        "c000c00000c000c",
+        "0c00c00000c000c",
+        "00ccc000000000c",
+        "0000c00000000c0",
+        "00000cccccccc00",
+        "000000000000000",
+        "000000000000000",
+    ],
+    'fog': [
+        "000000000000000",
+        "000000000000000",
+        "000000000000000",
+        "0000cccccccccc0",
+        "000000000000000",
+        "0ccccccccccc000",
+        "000000000000000",
+        "000cccccccccccc",
+        "000000000000000",
+        "ccccccccccc0000",
+        "000000000000000",
+        "00ccccccccccc00",
+        "000000000000000",
+        "000000000000000",
+        "000000000000000",
+    ],
+    'drizzle': [
+        "00000ccc0000000",
+        "0000c000cc00000",
+        "00cc000000c0000",
+        "0c0000000ccc000",
+        "c000000cc000c00",
+        "c0000cc0000ccc0",
+        "c000c00000c000c",
+        "0c00c00000c000c",
+        "00ccc000000000c",
+        "0000c00000000c0",
+        "00000cccccccc00",
+        "000000000000000",
+        "0000b0000b00000",
+        "000000000000b00",
+        "00b0000b0000000",
+    ],
+    'rain': [
+        "00000ccc0000000",
+        "0000c000cc00000",
+        "00cc000000c0000",
+        "0c0000000ccc000",
+        "c000000cc000c00",
+        "c0000cc0000ccc0",
+        "c000c00000c000c",
+        "0c00c00000c000c",
+        "00ccc000000000c",
+        "0000c00000000c0",
+        "00000cccccccc00",
+        "000000000000000",
+        "000b00b00b00b00",
+        "00b00b00b00b000",
+        "0b00b00b00b0000",
+    ],
+    'showers': [
+        "000000y00000000",
+        "0y0000y0000y000",
+        "00y0000000y0000",
+        "00000yyy0000000",
+        "0000y000y000000",
+        "000y00000y00000",
+        "yy0y00000ccc000",
+        "000y000cc000c00",
+        "0000ycc0000ccc0",
+        "00000c0000c000c",
+        "00y00c00000000c",
+        "0y0000c0000000c",
+        "0000000ccccccc0",
+        "00000000b000b00",
+        "0000000b000b000",
+    ],
+    'sleet': [
+        "00000ccc0000000",
+        "0000c000cc00000",
+        "00cc000000c0000",
+        "0c0000000ccc000",
+        "c000000cc000c00",
+        "c0000cc0000ccc0",
+        "c000c00000c000c",
+        "0c00c00000c000c",
+        "00ccc000000000c",
+        "0000c00000000c0",
+        "00000cccccccc00",
+        "000000000000000",
+        "0000b00w00b0000",
+        "000b00000b00w00",
+        "00b00w00b000000",
+    ],
+    'snow': [
+        "00000ccc0000000",
+        "0000c000cc00000",
+        "00cc000000c0000",
+        "0c0000000ccc000",
+        "c000000cc000c00",
+        "c0000cc0000ccc0",
+        "c000c00000c000c",
+        "0c00c00000c000c",
+        "00ccc000000000c",
+        "0000c00000000c0",
+        "0w000cccccccc00",
+        "000000000000000",
+        "000w000w0000w00",
+        "w00000000w00000",
+        "00000w0000000w0",
+    ],
+    'thunder': [
+        "00000ccc0000000",
+        "0000c000cc00000",
+        "00cc000000c0000",
+        "0c0000000ccc000",
+        "c000000cc000cc0",
+        "c0000cc0000c00c",
+        "0c00c000000000c",
+        "00ccc000000000c",
+        "0000c0000y000c0",
+        "00000cc0y0ccc00",
+        "0000000y0000000",
+        "000000yyyyy0000",
+        "000000000y00000",
+        "00000000y000000",
+        "0000000y0000000",
+    ],
 }
 
 
+COMPASS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW']
+
+
+def compass(deg: Optional[float]) -> str:
+    if deg is None:
+        return ''
+    return COMPASS[int((float(deg) + 22.5) // 45) % 8]
+
+
+def aqi_word(aqi: Optional[int]) -> str:
+    """European AQI bands (0-20 good, 20-40 fair, 40-60 moderate, 60-80 poor, above: very poor)."""
+    if aqi is None:
+        return '--'
+    if aqi <= 20:
+        return 'good'
+    if aqi <= 40:
+        return 'fair'
+    if aqi <= 60:
+        return 'mid'
+    if aqi <= 80:
+        return 'poor'
+    return 'bad'
+
+
+def _num(v: Any) -> Optional[float]:
+    try:
+        return None if v is None else float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _int(v: Any) -> Optional[int]:
+    f = _num(v)
+    return None if f is None else int(round(f))
+
+
+def _at(lst: List[Any], i: int) -> Any:
+    return lst[i] if 0 <= i < len(lst) else None
+
+
+def _ts(v: Any) -> Optional[datetime]:
+    try:
+        return datetime.fromisoformat(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _split_timeout(timeout: float) -> Tuple[float, float]:
+    return min(1.0, max(0.2, timeout / 3.0)), max(2.5, timeout)
+
+
 def fetch_weather(lat: float, lon: float, timeout: float = 6.0) -> WeatherData:
-    tz = 'Europe/Zurich'
-    url = (
-        'https://api.open-meteo.com/v1/forecast'
-        f'?latitude={lat}&longitude={lon}'
-        '&current=temperature_2m,weather_code,relative_humidity_2m,apparent_temperature,wind_speed_10m'
-        '&daily=temperature_2m_max,temperature_2m_min,uv_index_max,precipitation_probability_max'
-        # 15-minute precipitation for today and tomorrow (192 slots, ~7 KB)
-        '&minutely_15=precipitation,snowfall,precipitation_probability&forecast_days=2'
-        f'&timezone={tz}'
-    )
-    # Split timeouts similar to departures
-    connect_timeout = min(1.0, max(0.2, timeout / 3.0))
-    read_timeout = max(2.5, timeout)
-    r = _session().get(url, timeout=(connect_timeout, read_timeout))
+    params = {
+        'latitude': lat,
+        'longitude': lon,
+        'current': 'temperature_2m,apparent_temperature,relative_humidity_2m,dew_point_2m,weather_code,'
+                   'is_day,pressure_msl,wind_speed_10m,wind_gusts_10m,wind_direction_10m',
+        'hourly': 'temperature_2m,precipitation,precipitation_probability',
+        'daily': 'weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,'
+                 'sunrise,sunset,sunshine_duration,uv_index_max',
+        'forecast_days': FORECAST_DAYS,
+        'timezone': TZ,
+    }
+    r = _session().get('https://api.open-meteo.com/v1/forecast', params=params, timeout=_split_timeout(timeout))
     r.raise_for_status()
     j = r.json()
-    cur = j.get('current', {}) or j.get('current_weather', {})
-    daily = j.get('daily', {})
-    # Some variants use 'current_weather'; normalize keys
-    temp_now = cur.get('temperature_2m') if 'temperature_2m' in cur else cur.get('temperature')
-    wcode = int(cur.get('weather_code') if 'weather_code' in cur else cur.get('weathercode', 0) or 0)
-    kind_desc = _w_code_to_kind_desc(wcode)
-    tmin_list = list(daily.get('temperature_2m_min') or []) if daily else []
-    tmax_list = list(daily.get('temperature_2m_max') or []) if daily else []
-    pprob_list = list(daily.get('precipitation_probability_max') or []) if daily else []
-    uvmax_list = list(daily.get('uv_index_max') or []) if daily else []
-    tmin0 = tmin_list[0] if tmin_list else None
-    tmax0 = tmax_list[0] if tmax_list else None
-    pprob0 = pprob_list[0] if pprob_list else None
-    uvmax0 = uvmax_list[0] if uvmax_list else None
-    slots = _parse_minutely(j.get('minutely_15') or {})
-    out: WeatherData = WeatherData(
-        now_temp=round(float(temp_now)) if temp_now is not None else None,
-        app_temp=round(float(cur.get('apparent_temperature'))) if cur.get('apparent_temperature') is not None else None,
-        rh=int(cur.get('relative_humidity_2m')) if cur.get('relative_humidity_2m') is not None else None,
-        wind=round(float(cur.get('wind_speed_10m'))) if cur.get('wind_speed_10m') is not None else None,
-        code=wcode,
-        kind=kind_desc['kind'],
-        desc=kind_desc['desc'],
-        tmin=round(float(tmin0)) if tmin0 is not None else None,
-        tmax=round(float(tmax0)) if tmax0 is not None else None,
-        pprob=int(round(float(pprob0))) if pprob0 is not None else None,
-        uvmax=int(round(float(uvmax0))) if uvmax0 is not None else None,
-        slots=slots,
+    cur = j.get('current') or {}
+    code = _int(cur.get('weather_code')) or 0
+    is_day = cur.get('is_day', 1) != 0
+    days = _parse_daily(j.get('daily') or {})
+    today = days[0] if days else {}
+    return WeatherData(
+        now_temp=_int(cur.get('temperature_2m')),
+        app_temp=_int(cur.get('apparent_temperature')),
+        rh=_int(cur.get('relative_humidity_2m')),
+        dew=_int(cur.get('dew_point_2m')),
+        pressure=_int(cur.get('pressure_msl')),
+        wind=_int(cur.get('wind_speed_10m')),
+        gust=_int(cur.get('wind_gusts_10m')),
+        wind_dir=compass(_num(cur.get('wind_direction_10m'))),
+        code=code,
+        kind=weather_kind(code, is_day),
+        tmin=today.get('tmin'),
+        tmax=today.get('tmax'),
+        hours=_parse_hourly(j.get('hourly') or {}),
+        days=days,
+        aqi=_air_quality(lat, lon, timeout),
     )
+
+
+def _parse_hourly(h: Dict[str, Any]) -> List[HourSlot]:
+    """Hourly slots keyed by the hour's START.
+
+    Open-Meteo reports precipitation and its probability for the PRECEDING hour,
+    so the rain for 14:00-15:00 is the value stamped 15:00. Temperature is the
+    instantaneous value at the timestamp.
+    """
+    times = h.get('time') or []
+    precip = h.get('precipitation') or []
+    prob = h.get('precipitation_probability') or []
+    temp = h.get('temperature_2m') or []
+    out: List[HourSlot] = []
+    for i in range(len(times) - 1):
+        ts = _ts(times[i])
+        if ts is None:
+            continue
+        out.append((ts, _num(_at(precip, i + 1)) or 0.0, _num(_at(prob, i + 1)), _num(_at(temp, i))))
     return out
 
 
-# (slot start time in local time, precipitation mm, snowfall cm, probability % or None)
-PrecipSlot = Tuple[datetime, float, float, Optional[float]]
-
-
-def _parse_minutely(m: Dict[str, Any]) -> List[PrecipSlot]:
-    """Turn the Open-Meteo minutely_15 block into a list of PrecipSlot."""
-    times = m.get('time') or []
-    precip = m.get('precipitation') or []
-    snow = m.get('snowfall') or []
-    prob = m.get('precipitation_probability') or []
-    out: List[PrecipSlot] = []
-    for i, t in enumerate(times):
+def _parse_daily(d: Dict[str, Any]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for i, t in enumerate(d.get('time') or []):
         try:
-            ts = datetime.fromisoformat(t)
+            day = date.fromisoformat(t)
         except (TypeError, ValueError):
             continue
-        p = precip[i] if i < len(precip) else None
-        sn = snow[i] if i < len(snow) else None
-        pr = prob[i] if i < len(prob) else None
-        out.append((ts, float(p or 0.0), float(sn or 0.0), float(pr) if pr is not None else None))
+        sunshine = _num(_at(d.get('sunshine_duration') or [], i))
+        out.append({
+            'date': day,
+            'kind': weather_kind(_int(_at(d.get('weather_code') or [], i)) or 0, True),
+            'tmax': _int(_at(d.get('temperature_2m_max') or [], i)),
+            'tmin': _int(_at(d.get('temperature_2m_min') or [], i)),
+            'mm': _num(_at(d.get('precipitation_sum') or [], i)),
+            'sunrise': _ts(_at(d.get('sunrise') or [], i)),
+            'sunset': _ts(_at(d.get('sunset') or [], i)),
+            'sunshine_h': None if sunshine is None else sunshine / 3600.0,
+            'uv': _int(_at(d.get('uv_index_max') or [], i)),
+        })
     return out
 
 
-def _wet_flags(slots: List[PrecipSlot]) -> List[bool]:
-    """Per-slot 'wet' decision using the amount, hour-total and probability rules."""
-    n = len(slots)
-    flags: List[bool] = []
-    for i, s in enumerate(slots):
-        if s[1] < PRECIP_THRESHOLD_MM:
-            flags.append(False)
-            continue
-        prob = s[3] if len(s) > 3 else None
-        if prob is not None and prob < PRECIP_MIN_PROBABILITY:
-            flags.append(False)
-            continue
-        hour_total = sum(slots[j][1] for j in range(i, min(n, i + 4)))
-        flags.append(hour_total >= PRECIP_HOUR_MIN_MM)
-    return flags
-
-
-def precip_summary(slots: Optional[List[PrecipSlot]], now: Optional[datetime] = None) -> Optional[str]:
-    """One-line precipitation outlook for the bottom of the weather screen.
-
-    Before PRECIP_EVENING_HOUR the window is the rest of today, afterwards it is
-    the rest of tonight plus all of tomorrow. Possible results:
-      "Rain until 14:30"      raining now, first dry slot at 14:30
-      "Rain now"              raining now with no dry slot in the window
-      "Rain from 13:45"       dry now, first wet slot at 13:45 (still today)
-      "Rain tomorrow 13:45"   evening mode, first wet slot is tomorrow
-      "No rain today" / "No rain tomorrow"
-    "Snow" replaces "Rain" when the slot reports snowfall. None if no data.
-    """
-    if not slots:
-        return None
-    now = now or datetime.now()
-    evening = now.hour >= PRECIP_EVENING_HOUR
-    today = now.date()
-    horizon_day = today + timedelta(days=1) if evening else today
-    flags = _wet_flags(slots)
-    wet_by_time = {s[0]: f for s, f in zip(slots, flags)}
-    window = [s for s in slots
-              if s[0] + timedelta(minutes=15) > now and s[0].date() <= horizon_day]
-    if not window:
+def _air_quality(lat: float, lon: float, timeout: float) -> Optional[int]:
+    """European AQI (0 = clean air), cached per location; None if unavailable."""
+    key = (lat, lon)
+    now = time.time()
+    cached = _AQI_CACHE.get(key)
+    if cached and now - cached[0] < AQI_MAX_AGE_S:
+        return cached[1]
+    try:
+        r = _session().get('https://air-quality-api.open-meteo.com/v1/air-quality',
+                           params={'latitude': lat, 'longitude': lon, 'current': 'european_aqi', 'timezone': TZ},
+                           timeout=_split_timeout(timeout))
+        r.raise_for_status()
+        value = _int((r.json().get('current') or {}).get('european_aqi'))
+        _AQI_CACHE[key] = (now, value)
+        return value
+    except Exception:  # noqa: BLE001 - air quality is optional
+        if cached and now - cached[0] < AQI_KEEP_S:
+            return cached[1]
         return None
 
-    def wet(s: PrecipSlot) -> bool:
-        return wet_by_time.get(s[0], False)
 
-    def kind(s: PrecipSlot) -> str:
-        return 'Snow' if s[2] > 0 else 'Rain'
+def hours_from(weather: Optional[WeatherData], now: datetime, n: int) -> List[HourSlot]:
+    """The next n hourly slots, starting with the hour that contains `now`."""
+    start = now.replace(minute=0, second=0, microsecond=0)
+    hours = (weather or {}).get('hours') or []
+    return [h for h in hours if h[0] >= start][:n]
 
-    def hhmm(s: PrecipSlot) -> str:
-        return s[0].strftime('%H:%M')
 
-    first = window[0]
-    if wet(first):
-        dry = next((s for s in window[1:] if not wet(s)), None)
-        return f"{kind(first)} until {hhmm(dry)}" if dry else f"{kind(first)} now"
-    wet_slot = next((s for s in window if wet(s)), None)
-    if wet_slot is None:
-        return "No rain tomorrow" if evening else "No rain today"
-    if wet_slot[0].date() != today:
-        return f"{kind(wet_slot)} tomorrow {hhmm(wet_slot)}"
-    return f"{kind(wet_slot)} from {hhmm(wet_slot)}"
+def days_from(weather: Optional[WeatherData], today: date, n: int) -> List[Dict[str, Any]]:
+    days = (weather or {}).get('days') or []
+    return [d for d in days if d['date'] >= today][:n]

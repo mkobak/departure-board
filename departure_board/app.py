@@ -43,7 +43,7 @@ from .games.breakout import (
     draw_breakout_frame,
 )
 from .drawing import (
-    draw_frame, draw_weather_frame, draw_screensaver_frame,
+    draw_frame, draw_weather_frame, draw_screensaver_frame, WEATHER_PAGES,
     draw_telegram_frame, draw_menu_frame, draw_username_frame,
     draw_shutdown_frame,
     screensaver_random_pos, screensaver_reminder_pos, screensaver_bottom_reserved,
@@ -116,6 +116,8 @@ def run_loop(opts: argparse.Namespace):
     departures_all: List[Dict[str, Any]] = []      # full list from last fetch for current screen
     page_toggle: int = 0                           # 0 = first 4, 1 = next 4
     force_first_page: bool = False                 # after a stop change, hold page 0 until next rotation
+    weather_page: int = 0                          # weather screens: 0 now, 1 details, 2 rain, 3 temp, 4 days
+    WEATHER_PAGE_IDLE_S: float = 60.0              # back to the first weather page after this long without input
     rotation_alternate: int = 0                    # (legacy, unused with directional mode)
     last_fetch_time = 0.0                          # timestamp of last successful fetch
     next_scheduled_fetch = 0.0                     # when to fetch (rotation delay, periodic refresh)
@@ -654,9 +656,11 @@ def run_loop(opts: argparse.Namespace):
 
     def _accept_rotation(direction: int):
         nonlocal current_index, active_screen, departures, departures_all, page_toggle, force_first_page, display_dirty
+        nonlocal weather_page
         current_index = (current_index + (1 if direction > 0 else -1)) % len(screens)
         active_screen = screens[current_index]
         page_toggle = 0  # reset to first page on stop change
+        weather_page = 0
         force_first_page = True  # ensure the new stop displays page 0 until next rotation
         # Show the stop's recently fetched list right away (with minutes recomputed from
         # the absolute departure times); otherwise blank -> loading spinner until the fetch lands.
@@ -817,6 +821,11 @@ def run_loop(opts: argparse.Namespace):
             schedule_fetch(0.0)
         _update_display_rows_from_page()
 
+    def _next_weather_page():
+        nonlocal weather_page, display_dirty
+        weather_page = (weather_page + 1) % WEATHER_PAGES
+        display_dirty = True
+
     def _on_button():
         """Toggle page, wake screensaver, or double-click to enter/exit game menu."""
         nonlocal game_mode, menu_selection, menu_username, page_toggle, last_button_event
@@ -915,7 +924,10 @@ def run_loop(opts: argparse.Namespace):
                 display_dirty = True
             return
         _wake_from_screensaver()  # reset inactivity timer
-        _toggle_page()
+        if active_screen.get('type') == 'weather':
+            _next_weather_page()
+        else:
+            _toggle_page()
 
     # Early encoder init (before RGBMatrix) if requested
     if _HAVE_ENCODER and RotaryEncoder is not None and not getattr(opts, 'no_encoder', False) and getattr(opts, 'encoder_early', False):
@@ -1472,6 +1484,7 @@ def run_loop(opts: argparse.Namespace):
             # --- Screensaver activation check (runs from any mode) ---
             if not screensaver_active and screensaver_timeout > 0 and (now - last_interaction) >= screensaver_timeout:
                 screensaver_active = True
+                weather_page = 0
                 display_dirty = True
                 last_rendered_minute = ''  # force redraw (positions are picked below)
                 print(f"[screensaver] activated (dim={screensaver_brightness_night if night_active else screensaver_brightness})", file=sys.stderr)
@@ -1663,6 +1676,9 @@ def run_loop(opts: argparse.Namespace):
             # Weather: nothing cached for this city (stale data is shown while it refreshes
             # in the background; the fetch worker handles weather screens too).
             w_data: Optional[WeatherData] = None
+            if weather_page and (now - last_interaction) >= WEATHER_PAGE_IDLE_S:
+                weather_page = 0  # back to the first weather page after a minute without input
+                display_dirty = True
             if active_screen.get('type') == 'weather':
                 w_entry = weather_cache.get(f"{active_screen['city']}")
                 w_data = w_entry['data'] if w_entry else None
@@ -1684,7 +1700,7 @@ def run_loop(opts: argparse.Namespace):
             if display_dirty:
                 phase = spinner_phase if loading else None
                 if active_screen.get('type') == 'weather':
-                    offscreen = draw_weather_frame(offscreen, matrix, renderer, active_screen['header'], w_data, now_text=now_txt_override, audio_warning=_audio_warning_active(), loading_phase=phase)
+                    offscreen = draw_weather_frame(offscreen, matrix, renderer, active_screen['header'], w_data, now_text=now_txt_override, audio_warning=_audio_warning_active(), loading_phase=phase, page=weather_page)
                 else:
                     offscreen = draw_frame(offscreen, matrix, renderer, departures, active_screen['header'], active_screen['city_ref'], now_text=now_txt_override, audio_warning=_audio_warning_active(), loading_phase=phase)
                 last_rendered_minute = current_minute

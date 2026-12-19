@@ -1,22 +1,23 @@
 """All draw_* functions for the RGB LED matrix (except game-specific ones)."""
 from __future__ import annotations
 
+import math
 import queue
 import random
 import sys
 import time
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
 import fetch_departures as fd
 
-from .font import ADV_WIDTH, BITMAP, CHAR_H, CHAR_SPACING, CHAR_W, DESCENDERS, LINE_SPACING
+from .font import ADV_WIDTH, BITMAP, CHAR_H, CHAR_SPACING, CHAR_W, DESCENDERS, LINE_SPACING, TINY_FONT
 from .constants import BOARD_MARGIN, DEST_MINS_GAP, LINE_ID_DEST_GAP, RIGHT_MARGIN
 from .renderer import Renderer, make_draw_helpers
-from .weather import ICON_SIZE, WEATHER_ICONS, WeatherData, precip_summary
+from .weather import ICON_COLORS, ICON_SIZE, WEATHER_ICONS, WeatherData, aqi_word, days_from, hours_from
 from .reminders import handle_reminder_command
 
 
@@ -205,125 +206,321 @@ def draw_frame(off, matrix, renderer: Renderer, rows: List[Dict[str, Any]], head
     return matrix.SwapOnVSync(off)
 
 
+# --- Weather pages -------------------------------------------------------------
+# Five pages per city, cycled with the button: now, details, rain 12 h, temperature
+# 12 h, next 5 days. Content keeps the same margins as the departure screens:
+# 3 px left, 2 px right/bottom, and 2 blank rows under the header rule.
+WEATHER_PAGES = 5
+W_AMBER = (255, 140, 0)
+W_DIM = (120, 66, 0)          # labels, axes
+W_WHITE = (230, 230, 230)
+W_RAIN = (90, 170, 255)       # bars of light rain (under 0.5 mm/h)
+W_RAIN_HEAVY = (30, 110, 255)  # rain amounts (text) and bars of 0.5 mm/h and more
+W_CHANCE = (190, 190, 190)    # chance of rain
+W_HOT = (255, 70, 30)
+W_COLD = (80, 160, 255)
+W_SUN = (255, 210, 0)
+W_SUNSET = (120, 90, 0)
+W_DAY_NAMES = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+
+
+class _WeatherPainter:
+    """Coloured text/pixel helpers for the weather pages."""
+
+    def __init__(self, off, renderer: Renderer):
+        self.off = off
+        self.r = renderer
+
+    def px(self, x: int, y: int, col: Tuple[int, int, int]) -> None:
+        if 0 <= x < self.r.cols and 0 <= y < self.r.rows:
+            self.off.SetPixel(x, y, *col)
+
+    def measure(self, text: str, scale: int = 1) -> int:
+        return self.r.measure(text) * scale
+
+    def text(self, x: int, y: int, text: str, col: Tuple[int, int, int], scale: int = 1) -> int:
+        cur = x
+        for i, ch in enumerate(text):
+            bmp = BITMAP.get(ch, BITMAP[' '])
+            w = self.r.glyph_width(ch)
+            dy0 = 2 if ch in DESCENDERS else (1 if ch == ',' else 0)
+            for dy, brow in enumerate(bmp):
+                for dx, bit in enumerate(brow[:w]):
+                    if bit:
+                        for sy in range(scale):
+                            for sx in range(scale):
+                                self.px(cur + dx * scale + sx, y + (dy + dy0) * scale + sy, col)
+            cur += w * scale
+            if i != len(text) - 1:
+                cur += CHAR_SPACING * scale
+        return cur - x
+
+    def rtext(self, x_right: int, y: int, text: str, col: Tuple[int, int, int]) -> int:
+        """Right-aligned: the last lit column is x_right. Returns the left x."""
+        x = x_right - self.measure(text) + 1
+        self.text(x, y, text, col)
+        return x
+
+    def tiny_w(self, text: str) -> int:
+        return sum(len(TINY_FONT.get(ch, TINY_FONT[' '])[0]) + 1 for ch in text) - 1 if text else 0
+
+    def tiny(self, x: int, y: int, text: str, col: Tuple[int, int, int]) -> None:
+        cur = x
+        for ch in text:
+            g = TINY_FONT.get(ch, TINY_FONT[' '])
+            for dy, row in enumerate(g):
+                for dx, bit in enumerate(row):
+                    if bit == '1':
+                        self.px(cur + dx, y + dy, col)
+            cur += len(g[0]) + 1
+
+    def icon(self, x0: int, y0: int, kind: str) -> None:
+        bmp = WEATHER_ICONS.get(kind) or WEATHER_ICONS['cloudy']
+        for yy, row in enumerate(bmp):
+            for xx, ch in enumerate(row[:ICON_SIZE]):
+                col = ICON_COLORS.get(ch)
+                if col:
+                    self.px(x0 + xx, y0 + yy, col)
+
+
+def _deg(v: Optional[int]) -> str:
+    return f"{v}°" if v is not None else "--°"
+
+
+def _num_or_dash(v: Optional[int]) -> str:
+    return str(v) if v is not None else "--"
+
+
 def draw_weather_frame(off, matrix, renderer: Renderer, header_text: str, weather: Optional[WeatherData], now_text: Optional[str] = None, audio_warning: bool = False,
-                       loading_phase: Optional[int] = None):
-    """Draw a weather screen with header and a simple pictogram.
+                       loading_phase: Optional[int] = None, page: int = 0, now: Optional[datetime] = None):
+    """Draw one of the WEATHER_PAGES weather pages for a city.
 
     loading_phase: when not None, draw only the header and a loading spinner
                    (this animation step) instead of the weather content.
+    page:          0 now, 1 details, 2 rain next 12 h, 3 temperature next 12 h, 4 next 5 days.
     """
     off.Fill(0, 0, 0)
-    amber = (255, 140, 0)
     r = renderer
+    p = _WeatherPainter(off, r)
+    now = now or datetime.now()
+    page = page % WEATHER_PAGES
 
-    HEADER_BASELINE_Y = 2
-    RULE_Y = HEADER_BASELINE_Y + CHAR_H + 3
-    CONTENT_Y = RULE_Y + 1 + 6
+    HEADER_Y = 2
+    RULE_Y = HEADER_Y + CHAR_H + 3
+    TOP = RULE_Y + 3                       # two blank rows under the rule
+    X0 = BOARD_MARGIN + 2                  # 3
+    X1 = r.cols - BOARD_MARGIN - 2         # 125: last content column
+    YMAX = r.rows - 3                      # 61: last content row
 
-    def glyph_width(ch: str) -> int:
-        return r.glyph_width(ch)
-
-    def draw_glyph(x: int, y: int, ch: str):
-        bmp = BITMAP.get(ch, BITMAP[' '])
-        whole_offset = 2 if ch in DESCENDERS else (1 if ch == ',' else 0)
-        for dy, brow in enumerate(bmp):
-            for dx, bit in enumerate(brow[:glyph_width(ch)]):
-                if bit:
-                    off.SetPixel(x+dx, y+dy+whole_offset, *amber)
-
-    def measure(text: str) -> int:
-        return r.measure(text)
-
-    def draw_text(x: int, y: int, text: str):
-        cur = x
-        for i, ch in enumerate(text):
-            draw_glyph(cur, y, ch)
-            cur += glyph_width(ch)
-            if i != len(text) - 1:
-                cur += CHAR_SPACING
-        return cur - x
-
-    def truncate(text: str, max_w: int) -> str:
-        acc = []
-        cur = 0
-        for ch in text:
-            w = glyph_width(ch)
-            add = w if not acc else CHAR_SPACING + w
-            if cur + add > max_w:
-                break
-            acc.append(ch)
-            cur += add
-        return ''.join(acc)
-
-    # Header
-    now_txt = now_text if now_text is not None else datetime.now().strftime('%H:%M')
-    inner_left = BOARD_MARGIN + 2
-    inner_right = r.cols - BOARD_MARGIN - 1
-    inner_width = r.cols - 2 * BOARD_MARGIN - 1
-    time_w = measure(now_txt)
-    time_x = inner_right - time_w
+    # Header: city, page dots, clock
+    now_txt = now_text if now_text is not None else now.strftime('%H:%M')
+    time_x = X1 - p.measure(now_txt) + 1
+    p.text(time_x, HEADER_Y, now_txt, W_AMBER)
+    dots_x = time_x - 6 - (WEATHER_PAGES * 4 - 2)
+    if loading_phase is None:
+        for i in range(WEATHER_PAGES):
+            col = W_AMBER if i == page else W_DIM
+            for dx in range(2):
+                for dy in range(2):
+                    p.px(dots_x + i * 4 + dx, HEADER_Y + 3 + dy, col)
     city = header_text.strip()
-    city = truncate(city, max(0, time_x - inner_left - CHAR_SPACING))
-    draw_text(inner_left, HEADER_BASELINE_Y, city)
-    draw_text(time_x, HEADER_BASELINE_Y, now_txt)
-
-    # Rule
-    for x in range(0, r.cols):
-        off.SetPixel(x, RULE_Y, *amber)
+    max_city_w = dots_x - 4 - X0
+    while city and p.measure(city) > max_city_w:
+        city = city[:-1]
+    p.text(X0, HEADER_Y, city, W_AMBER)
+    for x in range(r.cols):
+        p.px(x, RULE_Y, W_AMBER)
 
     if loading_phase is not None:
-        _draw_spinner(off, r.cols // 2, CONTENT_Y + (r.rows - CONTENT_Y) // 2, loading_phase, amber)
+        content_y = RULE_Y + 7
+        _draw_spinner(off, r.cols // 2, content_y + (r.rows - content_y) // 2, loading_phase, W_AMBER)
         if audio_warning:
             _overlay_audio_warning(off, renderer)
         return matrix.SwapOnVSync(off)
 
-    # Icon painter from predefined bitmap
-    def draw_icon(x0: int, y0: int, kind: str):
-        bmp = WEATHER_ICONS.get(kind) or WEATHER_ICONS.get('cloudy')
-        if not bmp:
-            return
-        for yy, row in enumerate(bmp):
-            for xx, ch in enumerate(row[:ICON_SIZE]):
-                if ch == '1':
-                    off.SetPixel(x0 + xx, y0 + yy, *amber)
+    w = weather or WeatherData()
+    today_list = days_from(weather, now.date(), 1)
+    today = today_list[0] if today_list else {}
 
-    # Content layout: all text lines start at the same left edge; the current
-    # temperature and the icon sit in a right-hand column so the precipitation
-    # line at the bottom can run full width underneath the icon.
-    kind = weather['kind'] if weather else 'cloudy'
-    left_x = BOARD_MARGIN + 2
-    icon_x = r.cols - BOARD_MARGIN - 2 - ICON_SIZE      # 2px right padding like the header
-    icon_y = CONTENT_Y + CHAR_H + 2
-    nowt = weather.get('now_temp') if weather else None
-    cur_temp = f"{nowt}\u00b0" if nowt is not None else "--\u00b0"
-    # Temperature right-aligned to the icon's right edge, above it
-    draw_text(icon_x + ICON_SIZE - measure(cur_temp), CONTENT_Y, cur_temp)
-    draw_icon(icon_x, icon_y, kind)
-
-    # Left column: Min/Max, Wind, Real feel (kept clear of the right column)
-    tmin = weather.get('tmin') if weather else None
-    tmax = weather.get('tmax') if weather else None
-    wind = weather.get('wind') if weather else None
-    app = weather.get('app_temp') if weather else None
-
-    line1 = f"Min/Max: {tmin if tmin is not None else '--'}\u00b0/{tmax if tmax is not None else '--'}\u00b0"
-    line2 = f"Wind: {wind if wind is not None else '--'}" + (" km/h" if wind is not None else "")
-    line3 = f"Real feel: {app if app is not None else '--'}\u00b0"
-
-    left_max_w = max(0, icon_x - 4 - left_x)
-    draw_text(left_x, CONTENT_Y, truncate(line1, left_max_w))
-    draw_text(left_x, CONTENT_Y + CHAR_H + 3, truncate(line2, left_max_w))
-    draw_text(left_x, CONTENT_Y + 2*(CHAR_H + 3), truncate(line3, left_max_w))
-
-    # Bottom line (full width, below the icon): precipitation outlook
-    line4 = precip_summary(weather.get('slots') if weather else None)
-    if line4:
-        draw_text(left_x, CONTENT_Y + 3*(CHAR_H + 3), truncate(line4, max(0, r.cols - left_x - BOARD_MARGIN)))
+    if page == 0:
+        _weather_page_now(p, w, today, hours_from(weather, now, 6), X0, X1, TOP, YMAX)
+    elif page == 1:
+        _weather_page_details(p, w, today, X0, X1, TOP)
+    elif page == 2:
+        _weather_page_rain(p, hours_from(weather, now, 12), X0, X1, TOP)
+    elif page == 3:
+        _weather_page_temp(p, hours_from(weather, now, 12), days_from(weather, now.date() - timedelta(days=1), 3), X0, X1, TOP)
+    else:
+        _weather_page_days(p, days_from(weather, now.date(), 5), X0, TOP)
 
     if audio_warning:
         _overlay_audio_warning(off, renderer)
-
     return matrix.SwapOnVSync(off)
+
+
+def _weather_page_now(p: _WeatherPainter, w: WeatherData, today: Dict[str, Any], hours, X0: int, X1: int, TOP: int, YMAX: int) -> None:
+    # Icon and the current temperature at double size
+    p.icon(X0, TOP, w.get('kind') or 'cloudy')
+    p.text(X0 + ICON_SIZE + 4, TOP, _deg(w.get('now_temp')), W_AMBER, scale=2)
+    # Right column: labels left-aligned, values right-aligned
+    rx = 66
+    wind = w.get('wind')
+    wind_txt = f"{wind} {w.get('wind_dir') or ''}".strip() if wind is not None else "--"
+    for i, (label, value) in enumerate((('Feels', _deg(w.get('app_temp'))),
+                                        ('Wind', wind_txt),
+                                        ('Gust', _num_or_dash(w.get('gust'))))):
+        y = TOP + i * (CHAR_H + 2)
+        p.text(rx, y, label, W_DIM)
+        p.rtext(X1, y, value, W_AMBER)
+    # High / low under the icon, on the Gust row
+    y = TOP + 2 * (CHAR_H + 2)
+    x = X0 + p.text(X0, y, 'H', W_DIM) + 2
+    x += p.text(x, y, _deg(today.get('tmax')), W_HOT) + 6
+    x += p.text(x, y, 'L', W_DIM) + 2
+    p.text(x, y, _deg(today.get('tmin')), W_COLD)
+    # Rain over the next 6 hours: total amount and the highest hourly chance
+    y = TOP + 28
+    p.text(X0, y, 'Rain 6h', W_DIM)
+    if hours:
+        mm = sum(h[1] for h in hours)
+        probs = [h[2] for h in hours if h[2] is not None]
+        p.text(46, y, f"{mm:.1f}mm", W_RAIN_HEAVY)
+        if probs:
+            p.rtext(X1, y, f"{round(max(probs))}%", W_CHANCE)
+    else:
+        p.text(46, y, '--', W_RAIN_HEAVY)
+    # Strip: one cell per hour of those 6 hours, height = chance of rain
+    for k, h in enumerate(hours[:6]):
+        x0 = X0 + k * 21
+        hgt = round((h[2] or 0) / 100 * 7)
+        for x in range(x0, x0 + 18):
+            p.px(x, YMAX, W_DIM)
+            for yy in range(YMAX - hgt, YMAX):
+                p.px(x, yy, W_CHANCE)
+
+
+def _weather_page_details(p: _WeatherPainter, w: WeatherData, today: Dict[str, Any], X0: int, X1: int, TOP: int) -> None:
+    def hhmm(t: Optional[datetime]) -> str:
+        return t.strftime('%H:%M') if t else '--:--'
+    p.text(X0, TOP, 'Sun', W_DIM)
+    x = 27
+    x += p.text(x, TOP, hhmm(today.get('sunrise')), W_SUN) + 3
+    x += p.text(x, TOP, '→', W_DIM) + 3
+    p.text(x, TOP, hhmm(today.get('sunset')), W_SUN)
+    rh = w.get('rh')
+    sun_h = today.get('sunshine_h')
+    rows = [(('Hum', f"{rh}%" if rh is not None else '--'), ('Dew', _deg(w.get('dew')))),
+            (('Press', _num_or_dash(w.get('pressure'))), ('UV', _num_or_dash(today.get('uv')))),
+            (('Sunny', f"{sun_h:.1f}h" if sun_h is not None else '--'), ('Air', aqi_word(w.get('aqi'))))]
+    for i, ((l1, v1), (l2, v2)) in enumerate(rows):
+        y = TOP + 10 * (i + 1)
+        p.text(X0, y, l1, W_DIM)
+        p.rtext(60, y, v1, W_AMBER)
+        p.text(68, y, l2, W_DIM)
+        p.rtext(X1, y, v2, W_AMBER)
+
+
+# Shared x layout of the two 12-hour graphs: 12 columns, 9 px apart, from GX0.
+GRAPH_X0 = 17
+GRAPH_PITCH = 9
+GRAPH_LABEL_Y = 57
+
+
+def _hour_labels(p: _WeatherPainter, hours) -> None:
+    for k, h in enumerate(hours):
+        if h[0].hour % 3 == 0:
+            lbl = f"{h[0].hour:02d}"
+            p.tiny(GRAPH_X0 + k * GRAPH_PITCH + 4 - p.tiny_w(lbl) // 2, GRAPH_LABEL_Y, lbl, W_DIM)
+
+
+def _weather_page_rain(p: _WeatherPainter, hours, X0: int, X1: int, TOP: int) -> None:
+    tot = sum(h[1] for h in hours)
+    probs = [h[2] for h in hours if h[2] is not None]
+    x = X0 + p.text(X0, TOP, f"{tot:.1f}mm" if hours else '--', W_RAIN_HEAVY) + 4
+    p.text(x, TOP, '12h', W_DIM)
+    if probs:
+        x = p.rtext(X1, TOP, f"{round(max(probs))}%", W_CHANCE)
+        p.rtext(x - 5, TOP, 'max', W_DIM)
+    if not hours:
+        return
+    gtop, base = TOP + 10, TOP + 32          # bars 25..47, baseline 48, chance 50..54
+    # Scale: wettest hour rounded up to 0.5 mm, at least 1 mm (drizzle stays small)
+    mx = max(1.0, math.ceil(max(h[1] for h in hours) * 2) / 2)
+    lab = f"{mx:g}" if mx < 10 else f"{mx:.0f}"
+    p.tiny(GRAPH_X0 - 2 - p.tiny_w(lab), gtop, lab, W_RAIN_HEAVY)
+    p.tiny(GRAPH_X0 - 2 - p.tiny_w('0'), base - 4, '0', W_DIM)
+    for x in range(GRAPH_X0, GRAPH_X0 + len(hours) * GRAPH_PITCH - 2, 2):
+        p.px(x, gtop, W_DIM)                 # dotted line at the scale value
+    for k, (_, mm, prob, _) in enumerate(hours):
+        x0 = GRAPH_X0 + k * GRAPH_PITCH
+        hgt = round(min(mm, mx) / mx * (base - gtop))
+        if mm > 0 and hgt == 0:
+            hgt = 1
+        ph = round((prob or 0) / 100 * 5)
+        for x in range(x0, x0 + 7):
+            for y in range(base - hgt + 1, base + 1):
+                p.px(x, y, W_RAIN_HEAVY if mm >= 0.5 else W_RAIN)
+            p.px(x, base + 1, W_DIM)
+            for y in range(base + 8 - ph, base + 8):
+                p.px(x, y, W_CHANCE)
+    _hour_labels(p, hours)
+
+
+def _weather_page_temp(p: _WeatherPainter, hours, days, X0: int, X1: int, TOP: int) -> None:
+    p.text(X0, TOP, 'Temp 12h', W_DIM)
+    temps = [h[3] for h in hours if h[3] is not None]
+    if not temps:
+        return
+    tmin, tmax = min(temps), max(temps)
+    hi = _deg(round(tmax))
+    x = p.rtext(X1, TOP, hi, W_HOT)
+    x = p.rtext(x - 5, TOP, '-', W_DIM)
+    p.rtext(x - 5, TOP, _deg(round(tmin)), W_COLD)
+    gtop, gbot = TOP + 12, TOP + 36          # dot centres 27..51
+    span = max(3.0, tmax - tmin)
+    lo = (tmin + tmax) / 2 - span / 2
+
+    def ty(t: float) -> int:
+        return round(gbot - (t - lo) / span * (gbot - gtop))
+    # Sunrise / sunset inside the window: dotted vertical line
+    start = hours[0][0]
+    for d in days:
+        for key, col in (('sunrise', W_SUN), ('sunset', W_SUNSET)):
+            t = d.get(key)
+            if t is None:
+                continue
+            off_h = (t - start).total_seconds() / 3600
+            if 0 <= off_h < len(hours):
+                x = GRAPH_X0 + round(off_h * GRAPH_PITCH) + 3
+                for y in range(gtop - 2, gbot + 3, 2):
+                    p.px(x, y, col)
+    pts = [(GRAPH_X0 + k * GRAPH_PITCH + 3, ty(h[3]), h[3]) for k, h in enumerate(hours) if h[3] is not None]
+    for (xa, ya, _), (xb, yb, _) in zip(pts, pts[1:]):
+        n = max(abs(xb - xa), abs(yb - ya), 1)
+        for i in range(n + 1):
+            p.px(round(xa + (xb - xa) * i / n), round(ya + (yb - ya) * i / n), W_DIM)
+    for x, y, t in pts:
+        # cold blue -> amber -> hot red (a straight blue-red blend looks purple)
+        f = max(0.0, min(1.0, (t - lo) / span))
+        a, b, f2 = (W_COLD, W_AMBER, f * 2) if f < 0.5 else (W_AMBER, W_HOT, f * 2 - 1)
+        col = tuple(round(a[c] + (b[c] - a[c]) * f2) for c in range(3))
+        for dx, dy in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):
+            p.px(x + dx, y + dy, col)
+    _hour_labels(p, hours)
+
+
+def _weather_page_days(p: _WeatherPainter, days, X0: int, TOP: int) -> None:
+    for i, d in enumerate(days):
+        cx = X0 + i * 25 + 11
+        name = W_DAY_NAMES[d['date'].weekday()]
+        p.text(cx - p.measure(name) // 2, TOP, name, W_WHITE if i == 0 else W_AMBER)
+        p.icon(cx - ICON_SIZE // 2, TOP + 10, d.get('kind') or 'cloudy')
+        hi, lo = _num_or_dash(d.get('tmax')), _num_or_dash(d.get('tmin'))
+        p.tiny(cx - p.tiny_w(hi) // 2, TOP + 28, hi, W_HOT)
+        p.tiny(cx - p.tiny_w(lo) // 2, TOP + 35, lo, W_COLD)
+        mm = d.get('mm') or 0.0
+        s = f"{mm:.0f}mm" if mm >= 9.5 else (f"{mm:.1f}mm" if mm >= 0.05 else '0')
+        p.tiny(cx - p.tiny_w(s) // 2, TOP + 42, s, W_RAIN_HEAVY if mm >= 0.05 else W_DIM)
 
 
 # Reminder rows at the bottom of the screensaver: row 0 is the bottom text row,

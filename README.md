@@ -171,7 +171,8 @@ Run `python matrix_departure_board.py --help` for the full list.
 ## Rotary Encoder (Optional)
 
 A rotary encoder can cycle among predefined stops. Each detent advances to the next stop;
-button press toggles the departure page. Double-click enters the game menu.
+button press toggles the departure page (on weather screens: the next of 5 weather pages).
+Double-click enters the game menu, so leave a short pause between presses when paging.
 **Long-press (~3 seconds) triggers a clean shutdown** — see the section below.
 
 ### Decoding
@@ -253,25 +254,28 @@ Server time is ~1.1 s per request regardless of size, so that is the floor.
 
 ## Weather Screens
 
-Two weather screens (Basel, Zürich) use Open-Meteo (no API key). Besides the current
-temperature, min/max, wind and real-feel, the bottom line shows a precipitation outlook
-built from the 15-minute forecast:
+Two weather screens (Basel, Zürich) use Open-Meteo (no API key). Each has five pages;
+a button press moves to the next one (the dots in the header show which). Turning the
+encoder, the screensaver, or a minute without input returns to page 1.
 
-| Line | Meaning |
+| Page | Content |
 |---|---|
-| `Rain from 13:45` | dry now, first wet slot today at 13:45 |
-| `Rain until 14:30` | raining now, first dry slot at 14:30 (`Rain now` if it doesn't stop today) |
-| `No rain today` | nothing above the threshold for the rest of today |
-| `Rain tomorrow 09:00` / `No rain tomorrow` | from 20:00 the outlook covers tonight and tomorrow |
+| 1 Now | icon, current temperature, today's high/low, feels-like, wind (km/h + direction), gusts; `Rain 6h 0.5mm 100%` = total rain over the next 6 hours and the highest hourly chance of rain; the strip below has one cell per hour of those 6, height = chance |
+| 2 Details | sunrise → sunset, humidity, dew point, pressure (hPa), today's max UV, hours of sunshine today, air quality (European AQI: good / fair / mid / poor / bad) |
+| 3 Rain 12h | hourly rain bars (scale on the left = mm in one hour at the dotted line; at least 1 mm so drizzle stays small) and the chance of rain as grey bars below |
+| 4 Temp 12h | hourly temperature curve; dotted vertical line at sunset (dark) / sunrise (yellow) |
+| 5 Next days | 5 days: icon, high, low, rain total |
 
-`Snow` replaces `Rain` when the slot reports snowfall. A 15-minute slot counts as wet only if
-it has at least `PRECIP_THRESHOLD_MM` (0.1 mm), the hour starting there totals at least
-`PRECIP_HOUR_MIN_MM` (0.3 mm), and the model's precipitation probability is at least
-`PRECIP_MIN_PROBABILITY` (35%). The last two filter isolated 0.1 mm traces and low-confidence
-drizzle that other weather services report as dry, while light rain of ~0.5 mm/h still shows.
-The evening switch hour is `PRECIP_EVENING_HOUR`. All live in
-[departure_board/weather.py](departure_board/weather.py). The line is recomputed
-on every redraw from the cached forecast, so `from`/`until` times stay correct between fetches.
+Colours: amber text, dim amber labels, dark blue rain amounts (light blue bars = under 0.5 mm/h), grey chance of rain, red/blue
+high/low, yellow sun times. The icons distinguish day and night (moon), drizzle,
+showers, sleet / freezing rain, snow and thunder.
+
+Data: one forecast request per city (current, hourly, 6 days daily), refreshed when the
+cached copy is older than 10 minutes, plus the air-quality API at most once an hour.
+Open-Meteo stamps hourly rain with the end of the hour (the 15:00 value is the rain
+from 14:00 to 15:00); [departure_board/weather.py](departure_board/weather.py) shifts it so
+each bar belongs to the hour it starts at. The 12-hour windows are recomputed from the
+cached forecast on every redraw.
 
 ## Screensaver, Reminders & Night Dimming
 
