@@ -262,11 +262,11 @@ encoder, the screensaver, or a minute without input returns to page 1.
 |---|---|
 | 1 Now | icon, current temperature, today's high/low, feels-like, wind (km/h + direction), gusts; `Rain 6h 0.5mm 100%` = total rain over the next 6 hours and the highest hourly chance of rain; the strip below has one cell per hour of those 6, height = chance |
 | 2 Details | sunrise → sunset, humidity, dew point, pressure (hPa), today's max UV, hours of sunshine today, air quality (European AQI: good / fair / mid / poor / bad) |
-| 3 Rain 12h | hourly rain bars (scale on the left = mm in one hour at the dotted line; at least 1 mm so drizzle stays small) and the chance of rain as grey bars below |
+| 3 Rain 12h | hourly rain bars (the number on the left is the mm in one hour at the dotted line through it; at least 1 mm so drizzle stays small) and the chance of rain as grey bars below |
 | 4 Temp 12h | hourly temperature curve; dotted vertical line at sunset (dark) / sunrise (yellow) |
 | 5 Next days | 5 days: icon, high, low, rain total |
 
-Colours: amber text, dim amber labels, dark blue rain amounts (light blue bars = under 0.5 mm/h), grey chance of rain, red/blue
+Colours: amber text, darker red-orange labels, blue rain amounts (cyan bars = under 0.5 mm/h), grey chance of rain, red/blue
 high/low, yellow sun times. The icons distinguish day and night (moon), drizzle,
 showers, sleet / freezing rain, snow and thunder.
 

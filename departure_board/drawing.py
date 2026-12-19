@@ -14,7 +14,7 @@ import requests
 
 import fetch_departures as fd
 
-from .font import ADV_WIDTH, BITMAP, CHAR_H, CHAR_SPACING, CHAR_W, DESCENDERS, LINE_SPACING, TINY_FONT
+from .font import ADV_WIDTH, BITMAP, CHAR_H, CHAR_SPACING, CHAR_W, DESCENDERS, LINE_SPACING, TINY_FONT, TINY_H
 from .constants import BOARD_MARGIN, DEST_MINS_GAP, LINE_ID_DEST_GAP, RIGHT_MARGIN
 from .renderer import Renderer, make_draw_helpers
 from .weather import ICON_COLORS, ICON_SIZE, WEATHER_ICONS, WeatherData, aqi_word, days_from, hours_from
@@ -212,11 +212,11 @@ def draw_frame(off, matrix, renderer: Renderer, rows: List[Dict[str, Any]], head
 # 3 px left, 2 px right/bottom, and 2 blank rows under the header rule.
 WEATHER_PAGES = 5
 W_AMBER = (255, 140, 0)
-W_DIM = (120, 66, 0)          # labels, axes
-W_WHITE = (230, 230, 230)
-W_RAIN = (90, 170, 255)       # bars of light rain (under 0.5 mm/h)
-W_RAIN_HEAVY = (30, 110, 255)  # rain amounts (text) and bars of 0.5 mm/h and more
-W_CHANCE = (190, 190, 190)    # chance of rain
+W_DIM = (230, 100, 0)         # labels, axes: redder and a bit dimmer than W_AMBER
+W_WHITE = (165, 165, 165)
+W_RAIN = (0, 190, 210)        # bars of light rain (under 0.5 mm/h), cyan to stand apart
+W_RAIN_HEAVY = (30, 80, 255)  # rain amounts (text) and bars of 0.5 mm/h and more
+W_CHANCE = (150, 150, 150)    # chance of rain
 W_HOT = (255, 70, 30)
 W_COLD = (80, 160, 255)
 W_SUN = (255, 210, 0)
@@ -443,17 +443,18 @@ def _weather_page_rain(p: _WeatherPainter, hours, X0: int, X1: int, TOP: int) ->
         p.rtext(x - 5, TOP, 'max', W_DIM)
     if not hours:
         return
-    gtop, base = TOP + 10, TOP + 32          # bars 25..47, baseline 48, chance 50..54
+    label_y, base = TOP + 10, TOP + 32       # scale label 25..29, bars up to 47, baseline 48, chance 50..54
+    gtop = label_y + TINY_H // 2              # dotted scale line through the label's middle row (27)
     # Scale: wettest hour rounded up to 0.5 mm, at least 1 mm (drizzle stays small)
     mx = max(1.0, math.ceil(max(h[1] for h in hours) * 2) / 2)
     lab = f"{mx:g}" if mx < 10 else f"{mx:.0f}"
-    p.tiny(GRAPH_X0 - 2 - p.tiny_w(lab), gtop, lab, W_RAIN_HEAVY)
-    p.tiny(GRAPH_X0 - 2 - p.tiny_w('0'), base - 4, '0', W_DIM)
+    p.tiny(GRAPH_X0 - 2 - p.tiny_w(lab), label_y, lab, W_RAIN_HEAVY)
+    p.tiny(GRAPH_X0 - 2 - p.tiny_w('0'), base + 1 - TINY_H // 2, '0', W_DIM)   # centred on the baseline
     for x in range(GRAPH_X0, GRAPH_X0 + len(hours) * GRAPH_PITCH - 2, 2):
         p.px(x, gtop, W_DIM)                 # dotted line at the scale value
     for k, (_, mm, prob, _) in enumerate(hours):
         x0 = GRAPH_X0 + k * GRAPH_PITCH
-        hgt = round(min(mm, mx) / mx * (base - gtop))
+        hgt = round(min(mm, mx) / mx * (base - gtop))    # a bar at the scale value ends just under the line
         if mm > 0 and hgt == 0:
             hgt = 1
         ph = round((prob or 0) / 100 * 5)

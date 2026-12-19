@@ -86,11 +86,11 @@ def weather_kind(code: int, is_day: bool = True) -> str:
 # c = cloud, y = sun / lightning, m = moon, b = rain, w = snow.
 ICON_SIZE = 15
 ICON_COLORS: Dict[str, Tuple[int, int, int]] = {
-    'c': (170, 170, 170),
+    'c': (140, 140, 140),
     'y': (255, 210, 0),
     'm': (255, 230, 140),
-    'b': (30, 110, 255),
-    'w': (230, 230, 230),
+    'b': (30, 80, 255),
+    'w': (165, 165, 165),
 }
 WEATHER_ICONS: Dict[str, List[str]] = {
     'sunny': [
