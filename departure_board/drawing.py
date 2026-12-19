@@ -212,7 +212,7 @@ def draw_frame(off, matrix, renderer: Renderer, rows: List[Dict[str, Any]], head
 # 3 px left, 2 px right/bottom, and 2 blank rows under the header rule.
 WEATHER_PAGES = 5
 W_AMBER = (255, 140, 0)
-W_DIM = (230, 100, 0)         # labels, axes: redder and a bit dimmer than W_AMBER
+W_DIM = (200, 82, 0)          # labels, axes: redder and dimmer than W_AMBER; green kept at 2 PWM steps at night (no flicker)
 W_WHITE = (165, 165, 165)
 W_RAIN = (0, 190, 210)        # bars of light rain (under 0.5 mm/h), cyan to stand apart
 W_RAIN_HEAVY = (30, 80, 255)  # rain amounts (text) and bars of 0.5 mm/h and more
