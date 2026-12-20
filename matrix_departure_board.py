@@ -2,7 +2,7 @@
 """Departure board entry point. See departure_board/ package for implementation."""
 import sys
 
-from departure_board.app import main
+from departure_board.cli import main
 
 if __name__ == '__main__':  # pragma: no cover
     sys.exit(main())

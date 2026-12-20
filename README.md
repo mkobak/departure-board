@@ -23,7 +23,11 @@ departure-board/
 ├── locations.example.json       # Template for locations.json (your stops + weather cities, git-ignored)
 │
 ├── departure_board/             # Main application package
-│   ├── app.py                   # Event loop, CLI args, main()
+│   ├── app.py                   # Main loop: screens, input, menus, screensaver
+│   ├── cli.py                   # Command-line options, .env, main()
+│   ├── hardware.py              # Panel (rgbmatrix) and rotary encoder setup
+│   ├── fetcher.py               # Background fetching: caches, retries, offline marker
+│   ├── screens.py               # Screen list from locations.json; draws the current screen
 │   ├── drawing.py               # Frame rendering (departures, weather, screensaver, etc.)
 │   ├── renderer.py              # Text measurement, layout, draw helpers
 │   ├── font.py                  # Shared 5x7 bitmap font
@@ -35,8 +39,10 @@ departure-board/
 │   ├── scores.py                # High score persistence
 │   ├── settings.py              # Settings changed on the board (brightness level)
 │   └── games/
-│       ├── __init__.py          # Game registry
-│       └── snake.py             # Snake game
+│       ├── __init__.py          # Game registry (menu name -> class)
+│       ├── base.py              # Shared game flow: play, lost, Play again / Exit
+│       ├── snake.py             # Snake (logic + drawing)
+│       └── breakout.py          # Breakout (logic + drawing)
 │
 ├── tools/                       # Hardware debug/test utilities
 │   ├── encoder_debug.py         # Rotary encoder GPIO debugger
@@ -47,6 +53,8 @@ departure-board/
 ├── install_on_pi.sh             # Automated Pi setup script
 ├── update_on_pi.sh              # Pull + restart on the Pi (refreshes the installed unit)
 ├── deploy.sh                    # From your computer: copy locations.json, run update_on_pi.sh
+├── tests/                       # pytest suite (fake panel + encoder, canned data, no network)
+├── requirements-dev.txt         # requests + pytest, for running the tests on your computer
 ├── requirements.txt             # Python dependencies
 └── .env.example                 # Telegram bot credentials template
 ```
@@ -478,6 +486,28 @@ Pi OS. If `aplay` is missing, audio is silently disabled.
 ## Developer Mode (No Hardware)
 
 If `rgbmatrix` is not available, the script prints departures to stdout every cycle.
+
+## Tests
+
+On your computer (no Pi, no network; about 30 seconds):
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
+.venv/bin/python -m pytest
+```
+
+- `test_locations.py`: the example file loads; mistakes in `locations.json` give a clear error.
+- `test_reminders.py`: pickup days and the 20:00-09:00 reminder window.
+- `test_trains.py`: the direct-trains filter, train labels, delays and platform changes.
+- `test_screens.py`: every screen (also empty, loading, offline, without weather) stays inside
+  the 1-pixel frame; the home screen groups departures by direction.
+- `test_fetcher.py`: failed weather is retried once a minute (not in a loop), and the
+  offline marker comes and goes with failures.
+- `test_games.py`: both games through the board menu (Breakout played to game over, score
+  saved, Exit), plus Snake's rules.
+- `test_board.py`: the real main loop with a fake panel and encoder (`tests/fakes/`):
+  turning and pages, the hold menu and brightness, waking from the screensaver to the home
+  screen, the red offline clock.
 
 ## Debug Tools
 

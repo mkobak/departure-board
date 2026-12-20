@@ -1,3 +1,6 @@
-"""Game registry. Add new games here and in their own module."""
+"""Game registry: name in the games menu -> class. Add new games here and in their own module."""
+from .breakout import BreakoutGame
+from .snake import SnakeGame
 
-GAME_LIST = ["Snake", "Breakout"]
+GAMES = {'Snake': SnakeGame, 'Breakout': BreakoutGame}
+GAME_LIST = list(GAMES)
