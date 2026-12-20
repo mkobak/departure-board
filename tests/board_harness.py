@@ -13,6 +13,7 @@ import departure_board.cli as cli
 import departure_board.fetcher as fetcher
 import departure_board.scores as scores
 import departure_board.screens as screens
+import departure_board.menus as menus
 import departure_board.settings as S
 import departure_board.usernames as usernames
 from departure_board import drawing
@@ -27,10 +28,10 @@ LOCATIONS = {
 }
 # Frames are recorded under a label: (module, function, label). Each function is patched in
 # the module that defines it and under any name the board's modules imported it as.
-USERS = [A, screens]
+USERS = [A, screens, menus]
 DRAWS = [(drawing, name, name) for name in (
     'draw_frame', 'draw_train_frame', 'draw_home_frame', 'draw_weather_frame', 'draw_screensaver_frame',
-    'draw_board_menu_frame', 'draw_brightness_frame')] + [
+    'draw_board_menu_frame', 'draw_level_frame')] + [
                 (drawing, 'draw_username_frame', 'players'), (drawing, 'draw_menu_frame', 'games'),
                 (snake, 'draw_pregame_frame', 'snake_pregame'), (snake, 'draw_snake_frame', 'snake'),
                 (snake, 'draw_game_over_frame', 'snake_over'),

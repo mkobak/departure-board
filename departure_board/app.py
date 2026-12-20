@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
 import fetch_departures as fd
@@ -18,25 +19,27 @@ from .hardware import MATRIX_AVAILABLE, encoder_wanted, make_matrix, start_encod
 from .renderer import Renderer
 from .fetcher import Fetcher
 from .screens import build_screens, draw_screen, start_index
+from .menus import BoardMenu, Menu
 from .weather import WeatherData
 from .locations import load_locations
 from .scores import load_high_scores, save_high_score
-from .usernames import load_usernames, save_username
-from .games import GAME_LIST, GAMES
 from .games.base import Game
 from .drawing import (
-    draw_screensaver_frame, WEATHER_PAGES, draw_board_menu_frame, draw_brightness_frame,
-    draw_telegram_frame, draw_menu_frame, draw_username_frame,
-    draw_shutdown_frame, MAX_VISIBLE_USERNAMES,
+    draw_screensaver_frame, WEATHER_PAGES, draw_telegram_frame, draw_shutdown_frame,
     screensaver_random_pos, screensaver_reminder_pos, screensaver_bottom_reserved,
     fit_screensaver_line, _start_telegram_poller,
 )
 from .audio import AudioPlayer
 from .reminders import reminder_lines, reminders_version, set_pickups
 from .brightness import is_night, check_visibility, screensaver_color, darkest_amber, darkest_red, pwm_level
-from .brightness import (BRIGHTNESS_STEPS, DEFAULT_BRIGHTNESS_LEVEL, LABEL_DAY_MIN_HW, clamp_level,
-                         scaled_brightness, scaled_screensaver_dim)
-from .settings import load_settings, save_setting
+from .brightness import (DEFAULT_BRIGHTNESS_LEVEL, LABEL_DAY_MIN_HW, clamp_level, scaled_brightness,
+                         scaled_screensaver_dim)
+from .settings import load_settings
+
+# Button: holding it this long opens the board menu (or leaves a game / menu); menus go
+# back to the board after MENU_IDLE_S without input.
+MENU_HOLD_S: float = 1.0
+MENU_IDLE_S: float = 30.0
 
 
 def run_loop(opts: argparse.Namespace):
@@ -133,19 +136,11 @@ def run_loop(opts: argparse.Namespace):
                                                               night_brightness, base_night_brightness, base_pwm_bits)
     _scale_brightness_values()
 
-    # Game system state
-    game_mode: str = "normal"  # "normal" | "username" | "menu" | "pregame" | "game" (+ the board menus)
-    menu_selection: int = 0    # index into GAME_LIST
-    menu_username: str = "User"
-
-    # Username selection state
-    username_list: List[str] = load_usernames()
-    username_index: int = 0
-    username_scroll_offset: int = 0
+    # Menus (menus.py) and games (games/): at most one of them is on display
+    menu: Optional[Menu] = None       # the open menu, None = board or game
+    game: Optional[Game] = None       # the game being played
+    player: str = 'User'              # who plays it (for the high scores)
     cached_high_scores: List[Dict[str, Any]] = []
-    pregame_game: str = "Snake"  # which game the current pregame screen represents
-
-    game: Optional[Game] = None   # the game being played (game_mode "game")
 
     # Telegram message overlay
     telegram_queue: queue.Queue = queue.Queue(maxsize=10)
@@ -156,13 +151,7 @@ def run_loop(opts: argparse.Namespace):
     # board menu, or leaves a game / menu. Waking the screensaver and dismissing a
     # Telegram message still happen at once on press. No double click, so the button
     # can be pressed as fast as you like.
-    MENU_HOLD_S: float = 1.0
-    MENU_IDLE_S: float = 30.0         # menus go back to the board after this long without input
-    BOARD_MENU: List[str] = ['Games', 'Brightness', 'Shut down', 'Back']
-    MENU_MODES = ('board_menu', 'brightness', 'confirm_shutdown', 'username', 'menu', 'pregame')
     press_started: float = 0.0        # epoch of a press not yet resolved into click/hold (0 = none)
-    board_menu_sel: int = 0
-    shutdown_sel: int = 0             # 0 = No, 1 = Yes
     shutdown_requested: bool = False
     shutdown_initiated: bool = False
 
@@ -211,18 +200,20 @@ def run_loop(opts: argparse.Namespace):
 
     # --- Games (logic in departure_board/games) ---
 
-    def _start_game(game_cls) -> None:
-        nonlocal game_mode, game, display_dirty, cached_high_scores
+    def _start_game(game_cls, who: Optional[str] = None) -> None:
+        nonlocal menu, game, player, display_dirty, cached_high_scores
+        menu = None
         game = game_cls(opts.cols, opts.rows, sound=audio.play)
-        game_mode = "game"
+        if who is not None:
+            player = who
         cached_high_scores = load_high_scores(game.name)
         display_dirty = True
 
     def _exit_game():
         """'Exit' on a game-over screen (the score is already saved)."""
-        nonlocal game_mode, menu_username, display_dirty
-        game_mode = "normal"
-        menu_username = "User"
+        nonlocal game, player, display_dirty
+        game = None
+        player = 'User'
         display_dirty = True
         fetcher.schedule(0.0)
 
@@ -246,10 +237,7 @@ def run_loop(opts: argparse.Namespace):
         fetcher.schedule(rotate_fetch_delay)
 
     def _on_rotate(raw_delta: int):  # noqa: D401
-        nonlocal last_rotation_accept, last_rotation_action, menu_selection, display_dirty
-        nonlocal last_interaction
-        nonlocal username_index, username_scroll_offset
-        nonlocal board_menu_sel, shutdown_sel
+        nonlocal last_rotation_accept, last_rotation_action, display_dirty, last_interaction
         now = time.time()
         # Guard: ignore rotation shortly after a button press (mechanical press can jiggle encoder)
         if (now - last_button_event) < rotate_guard_after_button:
@@ -257,7 +245,7 @@ def run_loop(opts: argparse.Namespace):
         # A game in play sets its own debounce: Breakout's paddle wants every detent of a
         # fast spin, Snake fast consecutive turns. The 80 ms debounce + 300 ms action
         # cooldown used for menus/navigation would swallow most of them.
-        game_live = game_mode == "game" and game is not None and not game.over and not screensaver_active
+        game_live = game is not None and not game.over and not screensaver_active
         min_interval = game.ROTATE_MIN_INTERVAL if game_live else rotation_min_interval
         if now - last_rotation_accept < min_interval:
             return  # debounce / noise filter
@@ -278,43 +266,15 @@ def run_loop(opts: argparse.Namespace):
         # All other modes: coalesce multiple pulses from one physical twist
         if now - last_rotation_action < rotation_action_cooldown:
             return
-        # Board menu, brightness setting, shut-down confirmation
-        if game_mode in ("board_menu", "brightness", "confirm_shutdown"):
-            direction = 1 if raw_delta > 0 else -1
-            if game_mode == "board_menu":
-                board_menu_sel = (board_menu_sel + direction) % len(BOARD_MENU)
-            elif game_mode == "brightness":
-                _set_brightness_level(brightness_level + direction)
-            else:
-                shutdown_sel = (shutdown_sel + direction) % 2
-            display_dirty = True
-            last_rotation_action = now
-            return
-        # Username mode: dial scrolls the username list
-        if game_mode == "username":
-            direction = 1 if raw_delta > 0 else -1
-            if username_list:
-                username_index = (username_index + direction) % len(username_list)
-                if username_index >= username_scroll_offset + MAX_VISIBLE_USERNAMES:
-                    username_scroll_offset = username_index - MAX_VISIBLE_USERNAMES + 1
-                elif username_index < username_scroll_offset:
-                    username_scroll_offset = username_index
-            display_dirty = True
-            last_rotation_action = now
-            return
-        # Menu mode: dial scrolls the game selection
-        if game_mode == "menu":
-            direction = 1 if raw_delta > 0 else -1
-            menu_selection = (menu_selection + direction) % len(GAME_LIST)
-            display_dirty = True
-            last_rotation_action = now
-            return
-        # Pregame: ignore rotation
-        if game_mode == "pregame":
+        # A menu: the knob is the menu's
+        if menu is not None:
+            if menu.turn(direction):
+                display_dirty = True
+                last_rotation_action = now
             return
         # Game over: the dial switches between Play again / Exit (also nothing else
         # during the short red flash before that choice appears)
-        if game_mode == "game":
+        if game is not None:
             if game.choose(direction):
                 display_dirty = True
                 last_rotation_action = now
@@ -399,87 +359,49 @@ def run_loop(opts: argparse.Namespace):
 
     def _leave_to_board():
         """Back to the departure board from a game or any menu."""
-        nonlocal game_mode, menu_username, display_dirty, cached_high_scores
-        if game_mode == "game" and not game.over:    # left mid-game: keep the score
-            save_high_score(game.name, menu_username, game.score)
+        nonlocal menu, game, player, display_dirty, cached_high_scores
+        if game is not None and not game.over:    # left mid-game: keep the score
+            save_high_score(game.name, player, game.score)
             cached_high_scores = load_high_scores(game.name)
-        elif game_mode == "brightness":
-            save_setting('brightness_level', brightness_level)
-        game_mode = "normal"
-        menu_username = "User"
+        if menu is not None:
+            menu.leave()
+        menu = None
+        game = None
+        player = 'User'
         display_dirty = True
         fetcher.schedule(0.0)
 
+    def _open_menu(new_menu: Menu):
+        nonlocal menu, display_dirty
+        menu = new_menu
+        display_dirty = True
+
+    def _request_shutdown():
+        nonlocal shutdown_requested
+        shutdown_requested = True
+
+    # What the menus can ask of the board (see menus.py)
+    menu_host = SimpleNamespace(open=_open_menu, close=_leave_to_board, start_game=_start_game,
+                                shutdown=_request_shutdown, brightness=lambda: brightness_level,
+                                set_brightness=_set_brightness_level)
+
     def _on_hold():
         """Button held MENU_HOLD_S: open the board menu, or leave a game / menu."""
-        nonlocal game_mode, board_menu_sel, display_dirty
-        if game_mode == "normal":
-            game_mode = "board_menu"
-            board_menu_sel = 0
-            display_dirty = True
-            return
-        _leave_to_board()
+        if menu is None and game is None:
+            _open_menu(BoardMenu(menu_host))
+        else:
+            _leave_to_board()
 
     def _on_click():
         """Short press (acted on at release)."""
-        nonlocal game_mode, menu_selection, menu_username, page_toggle
-        nonlocal display_dirty, cached_high_scores
-        nonlocal pregame_game
-        nonlocal username_list, username_index, username_scroll_offset
-        nonlocal shutdown_sel, shutdown_requested
-        # Board menu: open the selected entry
-        if game_mode == "board_menu":
-            item = BOARD_MENU[board_menu_sel]
-            if item == 'Games':
-                game_mode = "username"
-                username_index = 0
-                username_scroll_offset = 0
-                username_list = load_usernames()
-            elif item == 'Brightness':
-                game_mode = "brightness"
-            elif item == 'Shut down':
-                game_mode = "confirm_shutdown"
-                shutdown_sel = 0
-            else:
-                game_mode = "normal"
-                fetcher.schedule(0.0)
+        nonlocal display_dirty
+        if menu is not None:
+            menu.click()
             display_dirty = True
-            return
-        # Brightness: keep the level and go back to the menu
-        if game_mode == "brightness":
-            save_setting('brightness_level', brightness_level)
-            game_mode = "board_menu"
-            display_dirty = True
-            return
-        # Shut-down confirmation
-        if game_mode == "confirm_shutdown":
-            if shutdown_sel == 1:
-                shutdown_requested = True
-            else:
-                game_mode = "board_menu"
-            display_dirty = True
-            return
-        # Single click in username mode: confirm selection -> go to game selection
-        if game_mode == "username":
-            menu_username = username_list[username_index] if username_list else "Player"
-            game_mode = "menu"
-            menu_selection = 0
-            display_dirty = True
-            return
-        # Single click in menu: go to pregame screen (high scores) of the selected game
-        if game_mode == "menu":
-            pregame_game = GAME_LIST[menu_selection]
-            cached_high_scores = load_high_scores(GAMES[pregame_game].name)
-            game_mode = "pregame"
-            display_dirty = True
-            return
-        # Single click in pregame: start the selected game
-        if game_mode == "pregame":
-            _start_game(GAMES[pregame_game])
             return
         # In a game: game over -> Play again / Exit; while playing it is the game's
         # (Breakout launches the ball)
-        if game_mode == "game":
+        if game is not None:
             if game.over_screen:
                 if game.over_sel == 0:
                     _start_game(type(game))
@@ -695,15 +617,7 @@ def run_loop(opts: argparse.Namespace):
                 while True:
                     new_msg = telegram_queue.get_nowait()
                     audio.play('notification')
-                    if game_mode == "username":
-                        new_name = new_msg.strip()
-                        if new_name and new_name not in username_list:
-                            username_list.append(new_name)
-                            save_username(new_name)
-                        display_dirty = True
-                    elif game_mode in ("menu", "pregame"):
-                        # Capture username from telegram message
-                        menu_username = new_msg.strip()[:6] or "User"
+                    if menu is not None and menu.message(new_msg):
                         display_dirty = True
                     else:
                         telegram_msg = new_msg
@@ -737,7 +651,7 @@ def run_loop(opts: argparse.Namespace):
                     press_started = 0.0
                     _on_click()
             # Menus close by themselves after a while without input
-            if game_mode in MENU_MODES and now - last_interaction >= MENU_IDLE_S:
+            if menu is not None and now - last_interaction >= MENU_IDLE_S:
                 _leave_to_board()
             # --- Shut down (confirmed in the board menu) -----------------------------
             if shutdown_requested and not shutdown_initiated:
@@ -760,7 +674,7 @@ def run_loop(opts: argparse.Namespace):
                     print(f'[shutdown] poweroff failed: {e}', file=sys.stderr)
                     shutdown_initiated = False
                 if not shutdown_initiated:
-                    game_mode = "normal"
+                    menu = None
                     display_dirty = True
             # If shutdown has been initiated we keep displaying the final frame
             # and skip the rest of the loop until systemd kills us.
@@ -775,7 +689,7 @@ def run_loop(opts: argparse.Namespace):
                 telegram_msg = None
                 display_dirty = True
                 last_rendered_minute = ''  # force the screensaver/normal frame to redraw
-            if telegram_msg is not None and game_mode == "normal":
+            if telegram_msg is not None and menu is None and game is None:
                 if display_dirty:
                     offscreen = draw_telegram_frame(offscreen, matrix, renderer, telegram_msg)
                     display_dirty = False
@@ -832,57 +746,26 @@ def run_loop(opts: argparse.Namespace):
                 time.sleep(poll_interval)
                 continue
             # --- A game is being played (logic in departure_board/games) ---
-            if game_mode == "game":
+            if game is not None:
                 redraw, lost = game.update(now)
                 if lost:
                     prev_best = cached_high_scores[0]['score'] if cached_high_scores else -1
                     game.new_high = game.score > prev_best
-                    save_high_score(game.name, menu_username, game.score)
+                    save_high_score(game.name, player, game.score)
                     cached_high_scores = load_high_scores(game.name)
                 if redraw or display_dirty:
-                    offscreen = game.render(offscreen, matrix, renderer, menu_username, cached_high_scores)
+                    offscreen = game.render(offscreen, matrix, renderer, player, cached_high_scores)
                     display_dirty = False
                 # Sleep only until the next step is due, so timing stays accurate at high speed
                 wait = poll_interval if game.over else max(0.005, game.next_step_in(time.time()))
                 time.sleep(min(wait, poll_interval))
                 continue
-            # --- Board menu, brightness, shut-down confirmation ---
-            if game_mode in ("board_menu", "brightness", "confirm_shutdown"):
+            # --- A menu (menus.py) ---
+            if menu is not None:
                 menu_minute = datetime.now().strftime('%H:%M')
-                if display_dirty or menu_minute != last_rendered_minute:
-                    if game_mode == "board_menu":
-                        offscreen = draw_board_menu_frame(offscreen, matrix, renderer, 'Menu', BOARD_MENU,
-                                                          board_menu_sel, night=_label_night())
-                    elif game_mode == "brightness":
-                        offscreen = draw_brightness_frame(offscreen, matrix, renderer, brightness_level,
-                                                          len(BRIGHTNESS_STEPS), night=_label_night())
-                    else:
-                        offscreen = draw_board_menu_frame(offscreen, matrix, renderer, 'Shut down?', ['No', 'Yes'],
-                                                          shutdown_sel, night=_label_night())
+                if display_dirty or (menu.SHOWS_CLOCK and menu_minute != last_rendered_minute):
+                    offscreen = menu.draw(offscreen, matrix, renderer, night=_label_night())
                     last_rendered_minute = menu_minute
-                    display_dirty = False
-                time.sleep(poll_interval)
-                continue
-            # --- Username selection mode ---
-            if game_mode == "username":
-                if display_dirty:
-                    offscreen = draw_username_frame(offscreen, matrix, renderer,
-                        username_list, username_index, username_scroll_offset)
-                    display_dirty = False
-                time.sleep(poll_interval)
-                continue
-            # --- Game menu mode ---
-            if game_mode == "menu":
-                if display_dirty:
-                    offscreen = draw_menu_frame(offscreen, matrix, renderer,
-                        GAME_LIST, menu_selection)
-                    display_dirty = False
-                time.sleep(poll_interval)
-                continue
-            # --- Pre-game screen (high scores + Play) ---
-            if game_mode == "pregame":
-                if display_dirty:
-                    offscreen = GAMES[pregame_game].draw_pregame(offscreen, matrix, renderer, cached_high_scores)
                     display_dirty = False
                 time.sleep(poll_interval)
                 continue

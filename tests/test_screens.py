@@ -32,7 +32,7 @@ def screens():
         yield f'weather page {page + 1}', lambda m, page=page: D.draw_weather_frame(m.CreateFrameCanvas(), m, R, 'Basel', w, page=page)
         yield f'weather page {page + 1} no data', lambda m, page=page: D.draw_weather_frame(m.CreateFrameCanvas(), m, R, 'Basel', None, page=page)
     yield 'menu', lambda m: D.draw_board_menu_frame(m.CreateFrameCanvas(), m, R, 'Menu', ['Games', 'Brightness', 'Shut down', 'Back'], 2)
-    yield 'brightness', lambda m: D.draw_brightness_frame(m.CreateFrameCanvas(), m, R, 5, 5)
+    yield 'brightness', lambda m: D.draw_level_frame(m.CreateFrameCanvas(), m, R, 'Brightness', 5, 5)
 
 
 @pytest.mark.parametrize('name, draw', list(screens()), ids=[n for n, _ in screens()])

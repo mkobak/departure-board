@@ -900,12 +900,13 @@ def draw_board_menu_frame(off, matrix, renderer: Renderer, title: str, items: Li
     return matrix.SwapOnVSync(off)
 
 
-def draw_brightness_frame(off, matrix, renderer: Renderer, level: int, levels: int,
-                          now_text: Optional[str] = None, night: bool = False):
-    """Brightness setting: one segment per level, lit up to the current one."""
+def draw_level_frame(off, matrix, renderer: Renderer, title: str, level: int, levels: int,
+                     now_text: Optional[str] = None, night: bool = False):
+    """A setting with levels 1..levels (e.g. brightness): one segment per level, lit up to
+    the current one, with how-to hints."""
     off.Fill(0, 0, 0)
     p = _WeatherPainter(off, renderer, night)
-    _draw_header(p, 'Brightness', now_text if now_text is not None else datetime.now().strftime('%H:%M'))
+    _draw_header(p, title, now_text if now_text is not None else datetime.now().strftime('%H:%M'))
     x0, x1 = BOARD_MARGIN, content_x1(renderer)
     gap = 4
     seg_w = (x1 - x0 + 1 - gap * (levels - 1)) // levels

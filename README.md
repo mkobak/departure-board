@@ -23,11 +23,12 @@ departure-board/
 ├── locations.example.json       # Template for locations.json (your stops + weather cities, git-ignored)
 │
 ├── departure_board/             # Main application package
-│   ├── app.py                   # Main loop: screens, input, menus, screensaver
+│   ├── app.py                   # Main loop: input, screensaver, brightness, Telegram
 │   ├── cli.py                   # Command-line options, .env, main()
 │   ├── hardware.py              # Panel (rgbmatrix) and rotary encoder setup
 │   ├── fetcher.py               # Background fetching: caches, retries, offline marker
 │   ├── screens.py               # Screen list from locations.json; draws the current screen
+│   ├── menus.py                 # Board menu, settings, shut down, game selection
 │   ├── drawing.py               # Frame rendering (departures, weather, screensaver, etc.)
 │   ├── renderer.py              # Text measurement, layout, draw helpers
 │   ├── font.py                  # Shared 5x7 bitmap font
@@ -489,7 +490,7 @@ If `rgbmatrix` is not available, the script prints departures to stdout every cy
 
 ## Tests
 
-On your computer (no Pi, no network; about 30 seconds):
+On your computer (no Pi, no network; under a minute):
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
@@ -503,11 +504,13 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
   the 1-pixel frame; the home screen groups departures by direction.
 - `test_fetcher.py`: failed weather is retried once a minute (not in a loop), and the
   offline marker comes and goes with failures.
+- `test_menus.py`: the menu screens with a fake board: brightness range and saving, shut
+  down only after Yes, a Telegram message adding a player.
 - `test_games.py`: both games through the board menu (Breakout played to game over, score
   saved, Exit), plus Snake's rules.
 - `test_board.py`: the real main loop with a fake panel and encoder (`tests/fakes/`):
-  turning and pages, the hold menu and brightness, waking from the screensaver to the home
-  screen, the red offline clock.
+  turning and pages, the hold menu and brightness, shut down, menus closing after 30 s,
+  waking from the screensaver to the home screen, the red offline clock.
 
 ## Debug Tools
 
