@@ -440,12 +440,11 @@ def _weather_page_details(p: _WeatherPainter, w: WeatherData, today: Dict[str, A
     _draw_moon(p, x - 4 - 7, y, age)
 
 
-# The two 12-hour graphs: 12 columns 7 px wide, 10 px apart (117 px in all), centred:
-# the rain graph together with its scale numbers on the left (3 px + 2 px gap), the
-# temperature graph on its own.
+# The two 12-hour graphs share one x layout, so the hour axis does not move when paging
+# between them: 12 columns 7 px wide, 10 px apart, 7..123. Centred within a pixel or two:
+# the rain graph with its scale digit on the left (2..4), the temperature graph on its own.
 GRAPH_PITCH = 10
-RAIN_GRAPH_X0 = 8      # scale numbers 3..5, bars 8..124
-TEMP_GRAPH_X0 = 6      # columns 6..122
+GRAPH_X0 = 7
 GRAPH_LABEL_Y = 58     # hour labels 58..62, on the bottom content row
 
 
@@ -468,11 +467,12 @@ def _weather_page_rain(p: _WeatherPainter, hours, X0: int, X1: int, TOP: int) ->
         return
     label_y, base = TOP + 10, TOP + 34       # scale label 24..28, bars up to 48, baseline 49, chance 51..55
     gtop = label_y + TINY_H // 2              # dotted scale line through the label's middle row (26)
-    # Scale: wettest hour rounded up to a whole mm, at least 1 mm (drizzle stays small)
-    mx = max(1, math.ceil(max(h[1] for h in hours)))
+    # Scale: wettest hour rounded up to a whole mm, at least 1 mm (drizzle stays small) and
+    # at most 9 mm (one digit fits left of the bars; heavier hours reach the top line)
+    mx = min(9, max(1, math.ceil(max(h[1] for h in hours))))
     lab = str(mx)
-    gx0 = RAIN_GRAPH_X0
-    p.tiny(max(X0, gx0 - 2 - p.tiny_w(lab)), label_y, lab, W_RAIN_HEAVY)   # 10+ mm/h: closer to the bars
+    gx0 = GRAPH_X0
+    p.tiny(gx0 - 2 - p.tiny_w(lab), label_y, lab, W_RAIN_HEAVY)
     p.tiny(gx0 - 2 - p.tiny_w('0'), base + 1 - TINY_H // 2, '0', p.dim)   # centred on the baseline
     for x in range(gx0, gx0 + (len(hours) - 1) * GRAPH_PITCH + 7, 2):
         p.px(x, gtop, p.dim)                 # dotted line at the scale value
@@ -501,7 +501,7 @@ def _weather_page_temp(p: _WeatherPainter, hours, days, X0: int, X1: int, TOP: i
     x = p.rtext(X1, TOP, hi, W_HOT)
     x = p.rtext(x - 5, TOP, '-', p.dim)
     p.rtext(x - 5, TOP, _deg(round(tmin)), W_COLD)
-    gx0 = TEMP_GRAPH_X0
+    gx0 = GRAPH_X0
     gtop, gbot = TOP + 12, TOP + 38          # dot centres 26..52
     span = max(3.0, tmax - tmin)
     lo = (tmin + tmax) / 2 - span / 2
@@ -808,6 +808,53 @@ def draw_shutdown_frame(off, matrix, renderer: Renderer, progress: float, haltin
         for y in range(1, bar_h - 1):
             off.SetPixel(bar_x + x, bar_y + y, 255, 140, 0)
 
+    return matrix.SwapOnVSync(off)
+
+
+# --- Board menu (hold the button) --------------------------------------------------
+MENU_PITCH = 12
+
+
+def _menu_list(p: '_WeatherPainter', items: List[str], selection: int, y0: int = CONTENT_TOP) -> None:
+    """Menu entries one per row: the selected one amber with a '>' marker, others dim."""
+    for i, item in enumerate(items):
+        y = y0 + i * MENU_PITCH
+        if i == selection:
+            p.text(BOARD_MARGIN, y, '>', W_AMBER)
+        p.text(BOARD_MARGIN + 9, y, item, W_AMBER if i == selection else p.dim)
+
+
+def draw_board_menu_frame(off, matrix, renderer: Renderer, title: str, items: List[str], selection: int,
+                          now_text: Optional[str] = None, night: bool = False):
+    """A list menu under the usual header (main menu, shut-down confirmation)."""
+    off.Fill(0, 0, 0)
+    p = _WeatherPainter(off, renderer, night)
+    _draw_header(p, title, now_text if now_text is not None else datetime.now().strftime('%H:%M'))
+    _menu_list(p, items, selection)
+    return matrix.SwapOnVSync(off)
+
+
+def draw_brightness_frame(off, matrix, renderer: Renderer, level: int, levels: int,
+                          now_text: Optional[str] = None, night: bool = False):
+    """Brightness setting: one segment per level, lit up to the current one."""
+    off.Fill(0, 0, 0)
+    p = _WeatherPainter(off, renderer, night)
+    _draw_header(p, 'Brightness', now_text if now_text is not None else datetime.now().strftime('%H:%M'))
+    x0, x1 = BOARD_MARGIN, content_x1(renderer)
+    gap = 4
+    seg_w = (x1 - x0 + 1 - gap * (levels - 1)) // levels
+    left = x0 + (x1 - x0 + 1 - (seg_w * levels + gap * (levels - 1))) // 2
+    for i in range(levels):
+        sx = left + i * (seg_w + gap)
+        for yy in range(CONTENT_TOP, CONTENT_TOP + 10):
+            for xx in range(sx, sx + seg_w):
+                edge = yy in (CONTENT_TOP, CONTENT_TOP + 9) or xx in (sx, sx + seg_w - 1)
+                if i < level:
+                    p.px(xx, yy, W_AMBER)
+                elif edge:
+                    p.px(xx, yy, p.dim)
+    for i, hint in enumerate(('Turn to adjust', 'Press when done')):
+        p.text((renderer.cols - p.measure(hint)) // 2, CONTENT_TOP + 18 + i * MENU_PITCH, hint, p.dim)
     return matrix.SwapOnVSync(off)
 
 

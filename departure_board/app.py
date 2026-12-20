@@ -45,6 +45,7 @@ from .games.breakout import (
 )
 from .drawing import (
     draw_frame, draw_weather_frame, draw_train_frame, draw_screensaver_frame, WEATHER_PAGES,
+    draw_board_menu_frame, draw_brightness_frame,
     DEPARTURE_PAGES, TRAIN_ROWS,
     draw_telegram_frame, draw_menu_frame, draw_username_frame,
     draw_shutdown_frame,
@@ -54,6 +55,9 @@ from .drawing import (
 from .audio import AudioPlayer
 from .reminders import reminder_lines, reminders_version, set_pickups
 from .brightness import is_night, check_visibility, screensaver_color, darkest_amber, darkest_red, pwm_level
+from .brightness import (BRIGHTNESS_STEPS, DEFAULT_BRIGHTNESS_LEVEL, LABEL_DAY_MIN_HW, clamp_level,
+                         scaled_brightness, scaled_screensaver_dim)
+from .settings import load_settings, save_setting
 
 
 def run_loop(opts: argparse.Namespace):
@@ -172,6 +176,21 @@ def run_loop(opts: argparse.Namespace):
     dark_active: bool = is_night(datetime.now(), dark_start, dark_end)
     pwm_bits_target: int = base_pwm_bits
     pwm_bits_swaps_left: int = 0   # SetPWMBits only touches the on-screen buffer: apply on consecutive frames
+    # Brightness level from the board menu (1-5, 3 = as configured) scales the day, night
+    # and screensaver brightness above. Kept in .settings.json across restarts.
+    base_day_brightness, base_night_brightness = day_brightness, night_brightness
+    base_ss_brightness, base_ss_brightness_night = screensaver_brightness, screensaver_brightness_night
+    brightness_level: int = clamp_level(load_settings().get('brightness_level', DEFAULT_BRIGHTNESS_LEVEL))
+
+    def _scale_brightness_values():
+        nonlocal day_brightness, night_brightness, screensaver_brightness, screensaver_brightness_night
+        day_brightness = scaled_brightness(base_day_brightness, brightness_level)
+        night_brightness = scaled_brightness(base_night_brightness, brightness_level)
+        screensaver_brightness = scaled_screensaver_dim(base_ss_brightness, brightness_level, day_brightness,
+                                                        base_day_brightness, base_pwm_bits)
+        screensaver_brightness_night = scaled_screensaver_dim(base_ss_brightness_night, brightness_level,
+                                                              night_brightness, base_night_brightness, base_pwm_bits)
+    _scale_brightness_values()
 
     # Game system state
     game_mode: str = "normal"  # "normal" | "username" | "menu" | "pregame" | "snake" | "breakout"
@@ -251,13 +270,18 @@ def run_loop(opts: argparse.Namespace):
     telegram_msg: Optional[str] = None     # currently displayed message
     telegram_expires: float = 0.0          # epoch time when overlay ends
 
-    # Long-press shutdown state. Hold the encoder button for SHUTDOWN_HOLD_S
-    # to trigger a clean poweroff. The overlay appears after SHUTDOWN_ARM_S so
-    # brief presses (normal clicks) never flash it.
-    SHUTDOWN_ARM_S: float = 1.0
-    SHUTDOWN_HOLD_S: float = 3.0
-    button_hold_start: float = 0.0  # epoch when current physical hold began (0 = not held)
-    shutdown_overlay_active: bool = False
+    # Button: a short press acts on release (click); holding it MENU_HOLD_S opens the
+    # board menu, or leaves a game / menu. Waking the screensaver and dismissing a
+    # Telegram message still happen at once on press. No double click, so the button
+    # can be pressed as fast as you like.
+    MENU_HOLD_S: float = 1.0
+    MENU_IDLE_S: float = 30.0         # menus go back to the board after this long without input
+    BOARD_MENU: List[str] = ['Games', 'Brightness', 'Shut down', 'Back']
+    MENU_MODES = ('board_menu', 'brightness', 'confirm_shutdown', 'username', 'menu', 'pregame')
+    press_started: float = 0.0        # epoch of a press not yet resolved into click/hold (0 = none)
+    board_menu_sel: int = 0
+    shutdown_sel: int = 0             # 0 = No, 1 = Yes
+    shutdown_requested: bool = False
     shutdown_initiated: bool = False
 
     def schedule_fetch(delay: float = 0.0):
@@ -689,6 +713,7 @@ def run_loop(opts: argparse.Namespace):
         nonlocal breakout_paddle_committed_dir, breakout_paddle_last_pulse_ts
         nonlocal breakout_paddle_opposite_count
         nonlocal username_index, username_scroll_offset
+        nonlocal board_menu_sel, shutdown_sel
         now = time.time()
         # Guard: ignore rotation shortly after a button press (mechanical press can jiggle encoder)
         if (now - last_button_event) < rotate_guard_after_button:
@@ -766,6 +791,18 @@ def run_loop(opts: argparse.Namespace):
         # All other modes: coalesce multiple pulses from one physical twist
         if now - last_rotation_action < rotation_action_cooldown:
             return
+        # Board menu, brightness setting, shut-down confirmation
+        if game_mode in ("board_menu", "brightness", "confirm_shutdown"):
+            direction = 1 if raw_delta > 0 else -1
+            if game_mode == "board_menu":
+                board_menu_sel = (board_menu_sel + direction) % len(BOARD_MENU)
+            elif game_mode == "brightness":
+                _set_brightness_level(brightness_level + direction)
+            else:
+                shutdown_sel = (shutdown_sel + direction) % 2
+            display_dirty = True
+            last_rotation_action = now
+            return
         # Username mode: dial scrolls the username list
         if game_mode == "username":
             direction = 1 if raw_delta > 0 else -1
@@ -835,17 +872,37 @@ def run_loop(opts: argparse.Namespace):
         weather_page = (weather_page + 1) % WEATHER_PAGES
         display_dirty = True
 
+    def _set_brightness_level(level: int):
+        nonlocal brightness_level, display_dirty, last_rendered_minute
+        level = clamp_level(level)
+        if level == brightness_level:
+            return
+        brightness_level = level
+        _scale_brightness_values()
+        target = night_brightness if night_active else day_brightness
+        try:
+            matrix.brightness = target
+        except Exception as e:  # noqa: BLE001
+            print(f"[brightness] failed to set brightness {target}: {e}", file=sys.stderr)
+        display_dirty = True
+        last_rendered_minute = ''
+        print(f"[brightness] level {brightness_level}: day {day_brightness}, night {night_brightness}, "
+              f"screensaver {screensaver_brightness}/{screensaver_brightness_night} (hw={target})", file=sys.stderr)
+
+    def _label_night() -> bool:
+        """Use the brighter label shade: the darker day shade flickers at low hw brightness."""
+        return int(getattr(matrix, 'brightness', day_brightness)) < LABEL_DAY_MIN_HW
+
     def _on_button():
-        """Toggle page, wake screensaver, or double-click to enter/exit game menu."""
-        nonlocal game_mode, menu_selection, menu_username, page_toggle, last_button_event
-        nonlocal telegram_msg, telegram_expires, display_dirty, cached_high_scores
-        nonlocal snake_game_over_sel, last_interaction, pregame_game
-        nonlocal username_list, username_index, username_scroll_offset
+        """Button pressed down (encoder thread). Wakes the screensaver or dismisses a
+        Telegram message at once; otherwise the main loop decides on release (click)
+        or after MENU_HOLD_S (hold)."""
+        nonlocal last_button_event, last_interaction, telegram_msg, telegram_expires, display_dirty
+        nonlocal press_started
         nowb = time.time()
         # Noise filter: ignore presses <100ms apart
         if (nowb - last_button_event) < 0.1:
             return
-        prev_button_time = last_button_event
         last_button_event = nowb
         last_interaction = nowb  # any real button press resets the screensaver idle timer
         # Dismiss telegram overlay on any button press
@@ -858,28 +915,72 @@ def run_loop(opts: argparse.Namespace):
         if screensaver_active:
             _wake_from_screensaver()
             return
-        # Double-click: second press within 100-400ms window
-        if (nowb - prev_button_time) < 0.4:
-            if game_mode in ("snake", "breakout", "menu", "pregame", "username"):
-                # Double-click from any game screen -> back to departures
-                if game_mode == "snake":
-                    score = len(snake_body) - 3
-                    save_high_score("snake", menu_username, score)
-                    cached_high_scores = load_high_scores("snake")
-                elif game_mode == "breakout":
-                    save_high_score("breakout", menu_username, breakout_score)
-                    cached_high_scores = load_high_scores("breakout")
-                game_mode = "normal"
-                menu_username = "User"
-                display_dirty = True
-                schedule_fetch(0.0)
-            else:
-                # Enter username selection from normal mode
+        press_started = nowb
+
+    def _leave_to_board():
+        """Back to the departure board from a game or any menu."""
+        nonlocal game_mode, menu_username, display_dirty, cached_high_scores
+        if game_mode == "snake" and not snake_game_over:
+            save_high_score("snake", menu_username, len(snake_body) - 3)
+            cached_high_scores = load_high_scores("snake")
+        elif game_mode == "breakout" and not breakout_game_over:
+            save_high_score("breakout", menu_username, breakout_score)
+            cached_high_scores = load_high_scores("breakout")
+        elif game_mode == "brightness":
+            save_setting('brightness_level', brightness_level)
+        game_mode = "normal"
+        menu_username = "User"
+        display_dirty = True
+        schedule_fetch(0.0)
+
+    def _on_hold():
+        """Button held MENU_HOLD_S: open the board menu, or leave a game / menu."""
+        nonlocal game_mode, board_menu_sel, display_dirty
+        if game_mode == "normal":
+            game_mode = "board_menu"
+            board_menu_sel = 0
+            display_dirty = True
+            return
+        _leave_to_board()
+
+    def _on_click():
+        """Short press (acted on at release)."""
+        nonlocal game_mode, menu_selection, menu_username, page_toggle
+        nonlocal display_dirty, cached_high_scores
+        nonlocal snake_game_over_sel, pregame_game
+        nonlocal username_list, username_index, username_scroll_offset
+        nonlocal shutdown_sel, shutdown_requested
+        # Board menu: open the selected entry
+        if game_mode == "board_menu":
+            item = BOARD_MENU[board_menu_sel]
+            if item == 'Games':
                 game_mode = "username"
                 username_index = 0
                 username_scroll_offset = 0
                 username_list = load_usernames()
-                display_dirty = True
+            elif item == 'Brightness':
+                game_mode = "brightness"
+            elif item == 'Shut down':
+                game_mode = "confirm_shutdown"
+                shutdown_sel = 0
+            else:
+                game_mode = "normal"
+                schedule_fetch(0.0)
+            display_dirty = True
+            return
+        # Brightness: keep the level and go back to the menu
+        if game_mode == "brightness":
+            save_setting('brightness_level', brightness_level)
+            game_mode = "board_menu"
+            display_dirty = True
+            return
+        # Shut-down confirmation
+        if game_mode == "confirm_shutdown":
+            if shutdown_sel == 1:
+                shutdown_requested = True
+            else:
+                game_mode = "board_menu"
+            display_dirty = True
             return
         # Single click in username mode: confirm selection -> go to game selection
         if game_mode == "username":
@@ -977,7 +1078,7 @@ def run_loop(opts: argparse.Namespace):
         # Some very old versions used 'gpio_mapping'; if present, set it dynamically.
         if hasattr(options, 'gpio_mapping'):
             setattr(options, 'gpio_mapping', opts.gpio_mapping)
-    options.brightness = opts.brightness
+    options.brightness = day_brightness  # configured value scaled by the menu brightness level
     # Allow user override of PWM / refresh tuning.
     if opts.pwm_lsb_ns is not None:
         # The library rejects values outside 50..3000 and the Python binding then
@@ -1398,70 +1499,44 @@ def run_loop(opts: argparse.Namespace):
             if not audio_warning_dismissed and (now - audio_startup_ts) >= AUDIO_WARNING_DURATION_S:
                 audio_warning_dismissed = True
                 display_dirty = True
-            # --- Long-press shutdown detection -------------------------------
-            # While the encoder button is physically held, count up; show an
-            # overlay after SHUTDOWN_ARM_S to confirm intent, trigger poweroff
-            # at SHUTDOWN_HOLD_S. Releasing before SHUTDOWN_HOLD_S aborts.
-            if encoder is not None and not shutdown_initiated:
-                if encoder.is_button_down():
-                    if button_hold_start == 0.0:
-                        button_hold_start = now
-                    held = now - button_hold_start
-                    if held >= SHUTDOWN_HOLD_S:
-                        shutdown_initiated = True
-                        shutdown_overlay_active = True
-                        # Final frame so the user sees "Goodbye" before halt.
-                        offscreen = draw_shutdown_frame(offscreen, matrix, renderer,
-                                                        progress=1.0, halting=True)
-                        # Hold the frame long enough to actually read it.
-                        # systemd will SIGTERM us soon after poweroff is called,
-                        # so we delay the call rather than try to redraw later.
-                        time.sleep(1.5)
-                        # sudo -n returns 1 immediately if password would be
-                        # required, so we can detect a missing sudoers rule
-                        # and recover instead of leaving a stuck overlay.
-                        try:
-                            result = subprocess.run(
-                                ['sudo', '-n', '/sbin/poweroff'],
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE,
-                                timeout=3.0,
-                            )
-                            if result.returncode != 0:
-                                err = (result.stderr or b'').decode(errors='replace').strip()
-                                print(f'[shutdown] sudo poweroff returned {result.returncode}: {err}',
-                                      file=sys.stderr)
-                                shutdown_initiated = False
-                                shutdown_overlay_active = False
-                                button_hold_start = 0.0
-                                display_dirty = True
-                        except Exception as e:  # noqa: BLE001
-                            print(f'[shutdown] poweroff failed: {e}', file=sys.stderr)
-                            shutdown_initiated = False
-                            shutdown_overlay_active = False
-                            button_hold_start = 0.0
-                            display_dirty = True
-                    elif held >= SHUTDOWN_ARM_S:
-                        if not shutdown_overlay_active:
-                            shutdown_overlay_active = True
-                        prog = (held - SHUTDOWN_ARM_S) / (SHUTDOWN_HOLD_S - SHUTDOWN_ARM_S)
-                        offscreen = draw_shutdown_frame(offscreen, matrix, renderer,
-                                                        progress=prog, halting=False)
-                else:
-                    if button_hold_start != 0.0:
-                        # Released. If we showed the overlay, force a redraw.
-                        if shutdown_overlay_active:
-                            shutdown_overlay_active = False
-                            display_dirty = True
-                        button_hold_start = 0.0
+            # --- Button: click on release, hold opens the menu / leaves a game ---------
+            if press_started:
+                down = encoder is not None and encoder.is_button_down()
+                if down and now - press_started >= MENU_HOLD_S:
+                    press_started = 0.0
+                    _on_hold()
+                elif not down:
+                    press_started = 0.0
+                    _on_click()
+            # Menus close by themselves after a while without input
+            if game_mode in MENU_MODES and now - last_interaction >= MENU_IDLE_S:
+                _leave_to_board()
+            # --- Shut down (confirmed in the board menu) -----------------------------
+            if shutdown_requested and not shutdown_initiated:
+                shutdown_requested = False
+                shutdown_initiated = True
+                # Final frame so the user sees "Goodbye" before halt. Hold it long
+                # enough to read: systemd SIGTERMs us soon after poweroff is called.
+                offscreen = draw_shutdown_frame(offscreen, matrix, renderer, progress=1.0, halting=True)
+                time.sleep(1.5)
+                # sudo -n returns 1 immediately if a password would be required, so a
+                # missing sudoers rule is detected instead of leaving a stuck frame.
+                try:
+                    result = subprocess.run(['sudo', '-n', '/sbin/poweroff'], stdout=subprocess.DEVNULL,
+                                            stderr=subprocess.PIPE, timeout=3.0)
+                    if result.returncode != 0:
+                        err = (result.stderr or b'').decode(errors='replace').strip()
+                        print(f'[shutdown] sudo poweroff returned {result.returncode}: {err}', file=sys.stderr)
+                        shutdown_initiated = False
+                except Exception as e:  # noqa: BLE001
+                    print(f'[shutdown] poweroff failed: {e}', file=sys.stderr)
+                    shutdown_initiated = False
+                if not shutdown_initiated:
+                    game_mode = "normal"
+                    display_dirty = True
             # If shutdown has been initiated we keep displaying the final frame
             # and skip the rest of the loop until systemd kills us.
             if shutdown_initiated:
-                time.sleep(poll_interval)
-                continue
-            if shutdown_overlay_active:
-                # The overlay is already drawn above; skip the normal render
-                # paths for this iteration so they don't clobber it.
                 time.sleep(poll_interval)
                 continue
             # --- Telegram message overlay (normal mode; also over the screensaver) ---
@@ -1576,6 +1651,23 @@ def run_loop(opts: argparse.Namespace):
                 # so move timing stays accurate at high speeds
                 time_until_move = max(0.005, (snake_last_move + snake_move_interval) - time.time())
                 time.sleep(min(time_until_move, poll_interval))
+                continue
+            # --- Board menu, brightness, shut-down confirmation ---
+            if game_mode in ("board_menu", "brightness", "confirm_shutdown"):
+                menu_minute = datetime.now().strftime('%H:%M')
+                if display_dirty or menu_minute != last_rendered_minute:
+                    if game_mode == "board_menu":
+                        offscreen = draw_board_menu_frame(offscreen, matrix, renderer, 'Menu', BOARD_MENU,
+                                                          board_menu_sel, night=_label_night())
+                    elif game_mode == "brightness":
+                        offscreen = draw_brightness_frame(offscreen, matrix, renderer, brightness_level,
+                                                          len(BRIGHTNESS_STEPS), night=_label_night())
+                    else:
+                        offscreen = draw_board_menu_frame(offscreen, matrix, renderer, 'Shut down?', ['No', 'Yes'],
+                                                          shutdown_sel, night=_label_night())
+                    last_rendered_minute = menu_minute
+                    display_dirty = False
+                time.sleep(poll_interval)
                 continue
             # --- Username selection mode ---
             if game_mode == "username":
@@ -1697,12 +1789,12 @@ def run_loop(opts: argparse.Namespace):
             if display_dirty:
                 phase = spinner_phase if loading else None
                 if active_screen.get('type') == 'weather':
-                    offscreen = draw_weather_frame(offscreen, matrix, renderer, active_screen['header'], w_data, now_text=now_txt_override, audio_warning=_audio_warning_active(), loading_phase=phase, page=weather_page, night=night_active)
+                    offscreen = draw_weather_frame(offscreen, matrix, renderer, active_screen['header'], w_data, now_text=now_txt_override, audio_warning=_audio_warning_active(), loading_phase=phase, page=weather_page, night=_label_night())
                 elif active_screen.get('dest_filter'):
-                    offscreen = draw_train_frame(offscreen, matrix, renderer, departures, active_screen['header'], now_text=now_txt_override, audio_warning=_audio_warning_active(), loading_phase=phase, night=night_active)
+                    offscreen = draw_train_frame(offscreen, matrix, renderer, departures, active_screen['header'], now_text=now_txt_override, audio_warning=_audio_warning_active(), loading_phase=phase, night=_label_night())
                 else:
                     offscreen = draw_frame(offscreen, matrix, renderer, departures, active_screen['header'], active_screen['city_ref'], now_text=now_txt_override, audio_warning=_audio_warning_active(), loading_phase=phase,
-                                          page=0 if force_first_page else page_toggle, pages=active_screen.get('pages', DEPARTURE_PAGES), night=night_active)
+                                          page=0 if force_first_page else page_toggle, pages=active_screen.get('pages', DEPARTURE_PAGES), night=_label_night())
                 last_rendered_minute = current_minute
                 display_dirty = False
             # No departures and nothing pending: fetch (e.g. time just became synchronized, or a

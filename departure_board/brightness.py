@@ -108,3 +108,40 @@ def screensaver_color(dim: int, hw_brightness: int) -> Tuple[int, int, int]:
     h = max(1, int(hw_brightness))
     scale = min(1.0, max(0.0, min(100.0, float(dim))) / h)
     return (int(255 * scale), int(140 * scale), 0)
+
+
+# --- User brightness setting (menu) ----------------------------------------------
+# Five levels; 3 is the configured brightness (--brightness / --night-brightness /
+# --screensaver-brightness*). The others scale all of it by these factors.
+BRIGHTNESS_STEPS = (0.7, 0.85, 1.0, 1.2, 1.4)
+DEFAULT_BRIGHTNESS_LEVEL = 3
+# Below this hardware brightness the dim label colours (green ~90) fall to the lowest PWM
+# step at --pwm-bits 7 and flicker, so lower levels stop here (night is 40 already).
+MIN_STEADY_HW = 37
+# From this hardware brightness up, the darker day shade of the label colour stays steady.
+LABEL_DAY_MIN_HW = 50
+
+
+def clamp_level(level: int) -> int:
+    return max(1, min(len(BRIGHTNESS_STEPS), int(level)))
+
+
+def scaled_brightness(base: int, level: int) -> int:
+    """Hardware brightness for a configured value at a menu level, kept at or above
+    MIN_STEADY_HW (or the configured value, if that is lower) and at most 100."""
+    base = int(base)
+    f = BRIGHTNESS_STEPS[clamp_level(level) - 1]
+    return max(min(base, MIN_STEADY_HW), min(100, int(round(base * f))))
+
+
+def scaled_screensaver_dim(base: int, level: int, hw: int, base_hw: int, pwm_bits: int) -> int:
+    """Screensaver brightness for a menu level. Scales like the panel, but never so low
+    that the clock's green channel drops below the PWM level it had as configured
+    (capped at two steps), which would make it flicker or turn red."""
+    f = BRIGHTNESS_STEPS[clamp_level(level) - 1]
+    want = pwm_level(screensaver_color(base, base_hw)[1], base_hw, pwm_bits)
+    want = min(want, 2 * pwm_quantum(pwm_bits))
+    dim = max(1, min(100, int(round(int(base) * f))))
+    while dim < 100 and pwm_level(screensaver_color(dim, hw)[1], hw, pwm_bits) < want:
+        dim += 1
+    return dim

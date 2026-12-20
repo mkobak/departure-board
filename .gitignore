@@ -59,6 +59,7 @@ Icon?
 *.bak
 *.orig
 .custom_reminder.json
+.settings.json
 
 # ---- Personal locations (see locations.example.json) ----
 locations.json

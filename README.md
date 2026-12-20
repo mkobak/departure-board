@@ -34,6 +34,7 @@ departure-board/
 │   ├── weather.py               # Open-Meteo weather integration
 │   ├── locations.py             # Loads stops / weather cities from locations.json
 │   ├── scores.py                # High score persistence
+│   ├── settings.py              # Settings changed on the board (brightness level)
 │   └── games/
 │       ├── __init__.py          # Game registry
 │       └── snake.py             # Snake game
@@ -215,11 +216,24 @@ Changes take effect after restarting the service.
 
 ## Rotary Encoder (Optional)
 
-A rotary encoder can cycle among predefined stops. Each detent advances to the next stop;
-button press shows the next of 3 departure pages (5 departures each; on weather screens: the next
-of 5 weather pages; a direct-trains screen has just one). Dots in the header show which page is on screen.
-Double-click enters the game menu, so leave a short pause between presses when paging.
-**Long-press (~3 seconds) triggers a clean shutdown** — see the section below.
+A rotary encoder with a push button controls everything:
+
+| Input | On the board | In a menu |
+|-------|--------------|-----------|
+| Turn | next / previous screen (stops, train table, weather cities) | move the selection / change the value |
+| Press | next page: 3 departure pages of 5, or the next of 5 weather pages (dots in the header show which) | open / confirm |
+| Hold ~1 s | open the menu | back to the board (also leaves a game; the score is saved) |
+
+Presses act when the button is released, so paging can be as fast as you like (there is
+no double click). Any input wakes the screensaver and dismisses a Telegram message.
+
+The menu has **Games** (player, then game), **Brightness** (5 levels, applied live; 3 is the
+configured `--brightness` / `--night-brightness` / screensaver brightness, the others scale all
+of them by 70 / 85 / 120 / 140 %; saved in `.settings.json`, kept across restarts), **Shut
+down** (asks for confirmation) and **Back**. Menus return to the board after 30 s without
+input. Lower levels never take the panel below hardware brightness 37, under which the dim
+label colours drop to the lowest PWM step and flicker; at night (40) that leaves little room
+to dim, so levels 1-2 mostly dim the day.
 
 ### Decoding
 
@@ -234,13 +248,11 @@ instant, so a bounce on the falling side of CLK registered as a reversed step. U
 or `2` for a detent every half cycle. The polling loop runs at 1 ms; if a very fast flick drops
 a detent that is a missed count, never a wrong direction.
 
-## Safe Shutdown (Long-Press)
+## Safe Shutdown
 
-Hold the encoder button for ~3 seconds to cleanly power off the Pi. After about
-1 second a "Shutting down" message with a progress bar appears on the panel;
-keep holding to confirm. Release before the bar fills to abort. Once the panel
-goes dark you can safely unplug. This avoids the SD-card corruption that hard
-power-cuts can cause.
+Hold the button to open the menu, choose **Shut down**, then **Yes** to cleanly power off
+the Pi. "Goodbye" shows briefly; once the panel goes dark you can safely unplug. This avoids
+the SD-card corruption that hard power-cuts can cause.
 
 ### One-time setup (already done by `install_on_pi.sh`)
 
