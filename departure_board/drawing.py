@@ -15,9 +15,11 @@ import requests
 import fetch_departures as fd
 
 from .font import ADV_WIDTH, BITMAP, CHAR_H, CHAR_SPACING, CHAR_W, DESCENDERS, LINE_SPACING, TINY_FONT, TINY_H
-from .constants import BOARD_MARGIN, DEST_MINS_GAP, LINE_ID_DEST_GAP, RIGHT_MARGIN
+from .constants import (BOARD_MARGIN, CONTENT_TOP, DEPARTURE_PITCH, DEST_MINS_GAP, HEADER_Y,
+                        LINE_ID_DEST_GAP, RULE_Y)
 from .renderer import Renderer, make_draw_helpers
-from .weather import ICON_COLORS, ICON_SIZE, WEATHER_ICONS, WeatherData, aqi_word, days_from, hours_from
+from .weather import (ICON_COLORS, ICON_SIZE, POLLEN_WORDS, SYNODIC_DAYS, WEATHER_ICONS, WeatherData, aqi_word,
+                      days_from, hours_from, moon_phase)
 from .reminders import handle_reminder_command
 
 
@@ -61,144 +63,99 @@ def _draw_spinner(off, cx: int, cy: int, phase: int, color: Tuple[int, int, int]
         off.SetPixel(x, y, *color)
 
 
+DEPARTURE_PAGES = 3  # stop screens: pages of departures, cycled with the button
+
+
+def draw_page_dots(off, right_x: int, y: int, n: int, page: int, on: Tuple[int, int, int], dim: Tuple[int, int, int]) -> int:
+    """Draw n 2x2 page dots (4 px pitch) ending at column right_x, top row y.
+    The current page is lit in `on`, the others in `dim`. Returns the left x."""
+    left = right_x - (n * 4 - 2) + 1
+    for i in range(n):
+        col = on if i == page else dim
+        for dx in range(2):
+            for dy in range(2):
+                off.SetPixel(left + i * 4 + dx, y + dy, *col)
+    return left
+
+
+def content_x1(renderer: Renderer) -> int:
+    """Last content column (126 on a 128-wide panel)."""
+    return renderer.cols - 1 - BOARD_MARGIN
+
+
+def _draw_header(p: '_WeatherPainter', title: str, now_txt: str, pages: int = 1, page: int = 0,
+                 dots: bool = True) -> None:
+    """Shared header of the departure, train and weather screens: title left, page dots
+    (when pages > 1 and dots) and clock right, rule underneath. The title is cut to leave
+    at least 4 blank columns before the dots or the clock."""
+    x0, x1 = BOARD_MARGIN, content_x1(p.r)
+    time_x = x1 - p.measure(now_txt) + 1
+    p.text(time_x, HEADER_Y, now_txt, W_AMBER)
+    right = time_x
+    if pages > 1 and dots:
+        right = draw_page_dots(p.off, time_x - 7, HEADER_Y + 3, pages, page, W_AMBER, p.dim)
+    title = title.strip()
+    while title and p.measure(title) > right - 4 - x0:
+        title = title[:-1]
+    p.text(x0, HEADER_Y, title, W_AMBER)
+    for x in range(p.r.cols):              # the rule runs edge to edge
+        p.px(x, RULE_Y, W_AMBER)
+
+
+def departure_header_name(header_text: str, city_reference: str) -> str:
+    """Stop name for the header: the part after the comma ('Basel, Denkmal' -> 'Denkmal'),
+    unless that is just the city again."""
+    station_city = fd._station_city(city_reference)
+    display_header = header_text.strip()
+    if ',' in display_header:
+        parts = [q.strip() for q in display_header.split(',')]
+        stop_name = (parts[1] or parts[0]) if len(parts) >= 2 else parts[0]
+    else:
+        stop_name = display_header
+    if station_city and stop_name.lower() == station_city.lower():
+        alts = [q.strip() for q in header_text.split(',') if q.strip().lower() != station_city.lower()]
+        if alts:
+            stop_name = alts[-1]
+    return stop_name
+
+
 def draw_frame(off, matrix, renderer: Renderer, rows: List[Dict[str, Any]], header_text: str, city_reference: str, now_text: Optional[str] = None, audio_warning: bool = False,
-               loading_phase: Optional[int] = None):
+               loading_phase: Optional[int] = None, page: int = 0, pages: int = 1, night: bool = False):
     """Draw a complete departure frame.
 
     off: off-screen canvas (re-used each frame)
     rows: departures (empty => blank list area)
-    header_text: text to render in the header (e.g., "Basel SBB -> Zurich HB")
+    header_text: text to render in the header (e.g., "Basel, Denkmal")
     city_reference: station name used for same-city destination stripping
     loading_phase: when not None, draw a loading spinner (this animation step)
                    centred in the list area (used while waiting for data)
+    page, pages:   current departure page and page count, shown as dots in the
+                   header when pages > 1 (hidden while loading)
+    night:         use the brighter night shade for the unlit dots
     """
     # Clear quickly using Fill (avoid per-pixel loops that cost CPU and can stutter PWM thread)
     off.Fill(0, 0, 0)
-    amber = (255, 140, 0)
-
     r = renderer
-
-    # Layout constants:
-    HEADER_BASELINE_Y = 2
-    RULE_Y = HEADER_BASELINE_Y + CHAR_H + 3  # 2 + 7 + 3 = 12
-    DEPARTURES_START_Y = RULE_Y + 1 + 4      # 12 + 1 + 4 = 17
-    cap = r.rows_capacity(DEPARTURES_START_Y)
-    prepared = r.prepare_rows(rows, city_reference, cap)
-
-    # Drawing helpers --------------------------------------------------
-    def glyph_width(ch: str) -> int:
-        return r.glyph_width(ch)
-
-    def draw_glyph(x: int, y: int, ch: str):
-        bmp = BITMAP.get(ch, BITMAP[' '])
-        # Descender whole glyph downward shift per demo for specific chars
-        whole_offset = 2 if ch in DESCENDERS else (1 if ch == ',' else 0)
-        for dy, brow in enumerate(bmp):
-            for dx, bit in enumerate(brow[:glyph_width(ch)]):
-                if bit:
-                    off.SetPixel(x+dx, y+dy+whole_offset, *amber)
-
-    def measure(text: str) -> int:
-        return r.measure(text)
-
-    def draw_text(x: int, y: int, text: str):
-        cur = x
-        for i, ch in enumerate(text):
-            draw_glyph(cur, y, ch)
-            cur += glyph_width(ch)
-            if i != len(text) - 1:
-                cur += CHAR_SPACING
-        return cur - x
-
-    # Header: time right, stop name left truncated, 1px padding on each side.
+    p = _WeatherPainter(off, r, night)
     now_txt = now_text if now_text is not None else datetime.now().strftime('%H:%M')
-    inner_left = BOARD_MARGIN + 1
-    # Header-specific left margin for stop name: 3px from the edge (includes 1px border + 2px padding)
-    header_left = BOARD_MARGIN + 2
-    inner_right = r.cols - BOARD_MARGIN - 1  # last drawable column inside header margin
-    inner_width = r.cols - 2 * BOARD_MARGIN - 1
-    time_w = measure(now_txt)
-    # leave 1px gap before inner_right
-    time_x = inner_right - time_w  # already leaves gap since inner_right not drawn on
-    # Determine stop name similarly to demo logic
-    station_city = fd._station_city(city_reference)
-    # Derive a display-friendly header: if it contains a comma, prefer the part after the comma
-    display_header = header_text.strip()
-    if ',' in display_header:
-        parts = [p.strip() for p in display_header.split(',')]
-        if len(parts) >= 2:
-            stop_name = parts[1] or parts[0]
-        else:
-            stop_name = parts[0]
-    else:
-        stop_name = display_header
-    if station_city and stop_name.lower() == station_city.lower():
-        alts = [p.strip() for p in header_text.split(',') if p.strip().lower() != station_city.lower()]
-        if alts:
-            stop_name = alts[-1]
+    _draw_header(p, departure_header_name(header_text, city_reference), now_txt, pages, page,
+                 dots=loading_phase is None)
 
-    # Truncate stop name to fit before time with at least 1px spacing
-    # Use header_left to achieve a 3px left margin (vs. 1px general board margin)
-    available_w = time_x - header_left - CHAR_SPACING
-    if available_w < 0:
-        available_w = 0
-
-    def truncate(text: str, max_w: int) -> str:
-        acc = []
-        cur = 0
-        for ch in text:
-            w = glyph_width(ch)
-            add = w if not acc else CHAR_SPACING + w
-            if cur + add > max_w:
-                break
-            acc.append(ch)
-            cur += add
-        return ''.join(acc)
-
-    stop_name = truncate(stop_name, available_w)
-
-    header_baseline = HEADER_BASELINE_Y
-    # Draw stop name with 3px left margin
-    draw_text(header_left, header_baseline, stop_name)
-    draw_text(time_x, header_baseline, now_txt)
-
-    # Rule line
-    rule_y = RULE_Y
-    for x in range(0, r.cols):  # full-width line (ignores horizontal margins)
-        off.SetPixel(x, rule_y, *amber)
-
-    # Departure rows start at:
-    rows_start_y = DEPARTURES_START_Y
-    line_height = CHAR_H + LINE_SPACING
-    for idx, row in enumerate(prepared):
-        y = rows_start_y + idx * line_height
-        ident_col_chars = int(row['ident_col_chars'])
-        ident_w = measure('X' * ident_col_chars)
+    # Rows: line right-aligned in its column, destination, minutes + apostrophe ending at x1
+    x0, x1 = BOARD_MARGIN, content_x1(r)
+    cap = max(0, (r.rows - BOARD_MARGIN - CONTENT_TOP - CHAR_H) // DEPARTURE_PITCH + 1)
+    for idx, row in enumerate(r.prepare_rows(rows, city_reference, cap)):
+        y = CONTENT_TOP + idx * DEPARTURE_PITCH
+        ident_w = p.measure('X' * int(row['ident_col_chars']))
         ident = row['ident_display']
-        # Right-align ident within the fixed column width
-        pad = max(0, ident_w - measure(ident))
-        draw_text(inner_left + pad, y, ident)
-        dest_start_x = inner_left + ident_w + LINE_ID_DEST_GAP
-        draw_text(dest_start_x, y, row['dest'])
-        mins = row['mins']
-        digits_w = measure(mins)
-        apostrophe_w = glyph_width("'")
-        total_minutes_w = digits_w + CHAR_SPACING + apostrophe_w + RIGHT_MARGIN
-        digits_start_x = inner_left + inner_width - total_minutes_w
-        apostrophe_x = inner_left + inner_width - RIGHT_MARGIN - apostrophe_w
-        # Draw digits
-        x_cur = digits_start_x
-        for i, dch in enumerate(mins):
-            draw_glyph(x_cur, y, dch)
-            x_cur += glyph_width(dch)
-            if i != len(mins) - 1:
-                x_cur += CHAR_SPACING
-        # Apostrophe after spacing
-        # ensure one spacing pixel exists (already accounted in total width calc)
-        draw_glyph(apostrophe_x, y, "'")
+        p.text(x0 + ident_w - p.measure(ident), y, ident, W_AMBER)
+        p.text(x0 + ident_w + LINE_ID_DEST_GAP, y, row['dest'], W_AMBER)
+        apostrophe_x = x1 - p.measure("'") + 1
+        p.text(apostrophe_x, y, "'", W_AMBER)
+        p.rtext(apostrophe_x - CHAR_SPACING - 1, y, row['mins'], W_AMBER)
 
     if loading_phase is not None:
-        _draw_spinner(off, r.cols // 2, rows_start_y + (r.rows - rows_start_y) // 2, loading_phase, amber)
+        _draw_spinner(off, r.cols // 2, CONTENT_TOP + (r.rows - CONTENT_TOP) // 2, loading_phase, W_AMBER)
 
     if audio_warning:
         _overlay_audio_warning(off, renderer)
@@ -208,8 +165,8 @@ def draw_frame(off, matrix, renderer: Renderer, rows: List[Dict[str, Any]], head
 
 # --- Weather pages -------------------------------------------------------------
 # Five pages per city, cycled with the button: now, details, rain 12 h, temperature
-# 12 h, next 5 days. Content keeps the same margins as the departure screens:
-# 3 px left, 2 px right/bottom, and 2 blank rows under the header rule.
+# 12 h, next 5 days. Same layout as the departure screens (constants.py): one blank
+# pixel on every side, header and rule shared, content from 2 rows under the rule.
 WEATHER_PAGES = 5
 W_AMBER = (255, 140, 0)
 # Labels / axes: redder and dimmer than W_AMBER. Separate day and night values because
@@ -288,6 +245,54 @@ class _WeatherPainter:
                     self.px(x0 + xx, y0 + yy, col)
 
 
+# --- Direct trains table --------------------------------------------------------
+# For a stop screen with a destination: the next direct trains as a small timetable
+# (train, scheduled departure + delay, platform) under a dim column-header row.
+TRAIN_ROWS = 4
+TRAIN_COL_DEP = 34     # x of the departure column
+TRAIN_HEAD_Y = CONTENT_TOP   # column-header row
+TRAIN_ROW0_Y = 25      # first train row (2 blank rows under the 'p' of 'Departure')
+TRAIN_PITCH = 10       # rows at 25, 35, 45, 55
+
+
+def draw_train_frame(off, matrix, renderer: Renderer, rows: List[Dict[str, Any]], header_text: str,
+                     now_text: Optional[str] = None, audio_warning: bool = False,
+                     loading_phase: Optional[int] = None, night: bool = False):
+    """Draw the direct-trains table (rows from fetch_departures.fetch_direct_trains).
+
+    Delays are shown in brackets after the scheduled time, a changed platform in red.
+    """
+    off.Fill(0, 0, 0)
+    p = _WeatherPainter(off, renderer, night)
+    X0, X1 = BOARD_MARGIN, content_x1(renderer)
+    now_txt = now_text if now_text is not None else datetime.now().strftime('%H:%M')
+    _draw_header(p, header_text, now_txt)
+
+    gleis_w = p.measure('Gleis')
+    gleis_cx = X1 - gleis_w // 2            # platforms centred under 'Gleis'
+    if loading_phase is not None:
+        _draw_spinner(off, renderer.cols // 2, CONTENT_TOP + (renderer.rows - CONTENT_TOP) // 2, loading_phase, W_AMBER)
+    else:
+        p.text(X0, TRAIN_HEAD_Y, 'Train', p.dim)
+        p.text(TRAIN_COL_DEP, TRAIN_HEAD_Y, 'Departure', p.dim)
+        p.rtext(X1, TRAIN_HEAD_Y, 'Gleis', p.dim)
+        if not rows:
+            p.text(X0, TRAIN_ROW0_Y, 'No direct trains', p.dim)
+        for i, row in enumerate(rows[:TRAIN_ROWS]):
+            y = TRAIN_ROW0_Y + i * TRAIN_PITCH
+            p.text(X0, y, str(row.get('line', '')), W_AMBER)
+            x = TRAIN_COL_DEP + p.text(TRAIN_COL_DEP, y, str(row.get('dep', '')), W_AMBER)
+            delay = int(row.get('delay') or 0)
+            if delay > 0:
+                p.text(x + 4, y, f"(+{delay})", W_HOT)
+            plat = str(row.get('plat') or '-')
+            p.text(gleis_cx - (p.measure(plat) - 1) // 2, y, plat, W_HOT if row.get('plat_changed') else W_AMBER)
+
+    if audio_warning:
+        _overlay_audio_warning(off, renderer)
+    return matrix.SwapOnVSync(off)
+
+
 def _deg(v: Optional[int]) -> str:
     return f"{v}°" if v is not None else "--°"
 
@@ -312,35 +317,15 @@ def draw_weather_frame(off, matrix, renderer: Renderer, header_text: str, weathe
     now = now or datetime.now()
     page = page % WEATHER_PAGES
 
-    HEADER_Y = 2
-    RULE_Y = HEADER_Y + CHAR_H + 3
-    TOP = RULE_Y + 3                       # two blank rows under the rule
-    X0 = BOARD_MARGIN + 2                  # 3
-    X1 = r.cols - BOARD_MARGIN - 2         # 125: last content column
-    YMAX = r.rows - 3                      # 61: last content row
+    TOP = CONTENT_TOP                      # 14
+    X0, X1 = BOARD_MARGIN, content_x1(r)   # 1..126
+    YMAX = r.rows - 1 - BOARD_MARGIN       # 62: last content row
 
-    # Header: city, page dots, clock
     now_txt = now_text if now_text is not None else now.strftime('%H:%M')
-    time_x = X1 - p.measure(now_txt) + 1
-    p.text(time_x, HEADER_Y, now_txt, W_AMBER)
-    dots_x = time_x - 6 - (WEATHER_PAGES * 4 - 2)
-    if loading_phase is None:
-        for i in range(WEATHER_PAGES):
-            col = W_AMBER if i == page else p.dim
-            for dx in range(2):
-                for dy in range(2):
-                    p.px(dots_x + i * 4 + dx, HEADER_Y + 3 + dy, col)
-    city = header_text.strip()
-    max_city_w = dots_x - 4 - X0
-    while city and p.measure(city) > max_city_w:
-        city = city[:-1]
-    p.text(X0, HEADER_Y, city, W_AMBER)
-    for x in range(r.cols):
-        p.px(x, RULE_Y, W_AMBER)
+    _draw_header(p, header_text, now_txt, WEATHER_PAGES, page, dots=loading_phase is None)
 
     if loading_phase is not None:
-        content_y = RULE_Y + 7
-        _draw_spinner(off, r.cols // 2, content_y + (r.rows - content_y) // 2, loading_phase, W_AMBER)
+        _draw_spinner(off, r.cols // 2, TOP + (r.rows - TOP) // 2, loading_phase, W_AMBER)
         if audio_warning:
             _overlay_audio_warning(off, renderer)
         return matrix.SwapOnVSync(off)
@@ -352,7 +337,7 @@ def draw_weather_frame(off, matrix, renderer: Renderer, header_text: str, weathe
     if page == 0:
         _weather_page_now(p, w, today, hours_from(weather, now, 6), X0, X1, TOP, YMAX)
     elif page == 1:
-        _weather_page_details(p, w, today, X0, X1, TOP)
+        _weather_page_details(p, w, today, X0, X1, TOP, now)
     elif page == 2:
         _weather_page_rain(p, hours_from(weather, now, 12), X0, X1, TOP)
     elif page == 3:
@@ -391,14 +376,15 @@ def _weather_page_now(p: _WeatherPainter, w: WeatherData, today: Dict[str, Any],
     if hours:
         mm = sum(h[1] for h in hours)
         probs = [h[2] for h in hours if h[2] is not None]
-        p.text(46, y, f"{mm:.1f}mm", W_RAIN_HEAVY)
+        p.text(X0 + 43, y, f"{mm:.1f}mm", W_RAIN_HEAVY)
         if probs:
             p.rtext(X1, y, f"{round(max(probs))}%", W_CHANCE)
     else:
-        p.text(46, y, '--', W_RAIN_HEAVY)
-    # Strip: one cell per hour of those 6 hours, height = chance of rain
+        p.text(X0 + 43, y, '--', W_RAIN_HEAVY)
+    # Strip: one cell per hour of those 6 hours, height = chance of rain; the cells
+    # spread over the full width (gaps of 3-4 px)
     for k, h in enumerate(hours[:6]):
-        x0 = X0 + k * 21
+        x0 = X0 + round(k * (X1 - X0 + 1 - 18) / 5)
         hgt = round((h[2] or 0) / 100 * 7)
         for x in range(x0, x0 + 18):
             p.px(x, YMAX, p.dim)
@@ -406,11 +392,31 @@ def _weather_page_now(p: _WeatherPainter, w: WeatherData, today: Dict[str, Any],
                 p.px(x, yy, W_CHANCE)
 
 
-def _weather_page_details(p: _WeatherPainter, w: WeatherData, today: Dict[str, Any], X0: int, X1: int, TOP: int) -> None:
+W_MOON_DARK = (100, 100, 100)  # unlit part of the moon (dimmest grey that stays steady at night)
+
+
+def _draw_moon(p: _WeatherPainter, x0: int, y0: int, age: float) -> None:
+    """7x7 moon at (x0, y0) for a moon `age` days after new moon: lit from the right
+    while waxing, from the left while waning (as seen from the northern hemisphere)."""
+    theta = 2 * math.pi * age / SYNODIC_DAYS
+    R = 3.5
+    for yy in range(7):
+        for xx in range(7):
+            dx, dy = xx - 3, yy - 3
+            if dx * dx + dy * dy > R * R:
+                continue
+            half = math.sqrt(max(0.0, R * R - dy * dy))      # half-width of this row
+            term = half * math.cos(theta)                     # terminator position
+            lit = dx >= term if theta < math.pi else dx <= -term   # pixel centre on the lit side
+            p.px(x0 + xx, y0 + yy, ICON_COLORS['m'] if lit else W_MOON_DARK)
+
+
+def _weather_page_details(p: _WeatherPainter, w: WeatherData, today: Dict[str, Any], X0: int, X1: int, TOP: int,
+                          now: Optional[datetime] = None) -> None:
     def hhmm(t: Optional[datetime]) -> str:
         return t.strftime('%H:%M') if t else '--:--'
     p.text(X0, TOP, 'Sun', p.dim)
-    x = 27
+    x = X0 + 24
     x += p.text(x, TOP, hhmm(today.get('sunrise')), W_SUN) + 3
     x += p.text(x, TOP, '→', p.dim) + 3
     p.text(x, TOP, hhmm(today.get('sunset')), W_SUN)
@@ -419,25 +425,35 @@ def _weather_page_details(p: _WeatherPainter, w: WeatherData, today: Dict[str, A
     rows = [(('Hum', f"{rh}%" if rh is not None else '--'), ('Dew', _deg(w.get('dew')))),
             (('Press', _num_or_dash(w.get('pressure'))), ('UV', _num_or_dash(today.get('uv')))),
             (('Sunny', f"{sun_h:.1f}h" if sun_h is not None else '--'), ('Air', aqi_word(w.get('aqi'))))]
+    pollen = w.get('pollen')
+    rows.append((('Moon', ''), (pollen[0], POLLEN_WORDS[pollen[1]]) if pollen else ('Pollen', '--')))
     for i, ((l1, v1), (l2, v2)) in enumerate(rows):
         y = TOP + 10 * (i + 1)
         p.text(X0, y, l1, p.dim)
         p.rtext(60, y, v1, W_AMBER)
         p.text(68, y, l2, p.dim)
         p.rtext(X1, y, v2, W_AMBER)
+    # Moon row: phase picture and how much of it is lit
+    age, lit = moon_phase(now.timestamp() if now else None)
+    y = TOP + 10 * len(rows)
+    x = p.rtext(60, y, f"{round(lit * 100)}%", W_AMBER)
+    _draw_moon(p, x - 4 - 7, y, age)
 
 
-# Shared x layout of the two 12-hour graphs: 12 columns, 9 px apart, from GX0.
-GRAPH_X0 = 17
-GRAPH_PITCH = 9
-GRAPH_LABEL_Y = 57
+# The two 12-hour graphs: 12 columns 7 px wide, 10 px apart (117 px in all), centred:
+# the rain graph together with its scale numbers on the left (3 px + 2 px gap), the
+# temperature graph on its own.
+GRAPH_PITCH = 10
+RAIN_GRAPH_X0 = 8      # scale numbers 3..5, bars 8..124
+TEMP_GRAPH_X0 = 6      # columns 6..122
+GRAPH_LABEL_Y = 58     # hour labels 58..62, on the bottom content row
 
 
-def _hour_labels(p: _WeatherPainter, hours) -> None:
+def _hour_labels(p: _WeatherPainter, hours, gx0: int) -> None:
     for k, h in enumerate(hours):
         if h[0].hour % 3 == 0:
             lbl = f"{h[0].hour:02d}"
-            p.tiny(GRAPH_X0 + k * GRAPH_PITCH + 3 - (p.tiny_w(lbl) - 1) // 2, GRAPH_LABEL_Y, lbl, p.dim)
+            p.tiny(gx0 + k * GRAPH_PITCH + 3 - (p.tiny_w(lbl) - 1) // 2, GRAPH_LABEL_Y, lbl, p.dim)
 
 
 def _weather_page_rain(p: _WeatherPainter, hours, X0: int, X1: int, TOP: int) -> None:
@@ -450,17 +466,18 @@ def _weather_page_rain(p: _WeatherPainter, hours, X0: int, X1: int, TOP: int) ->
         p.rtext(x - 5, TOP, 'max', p.dim)
     if not hours:
         return
-    label_y, base = TOP + 10, TOP + 32       # scale label 25..29, bars up to 47, baseline 48, chance 50..54
-    gtop = label_y + TINY_H // 2              # dotted scale line through the label's middle row (27)
+    label_y, base = TOP + 10, TOP + 34       # scale label 24..28, bars up to 48, baseline 49, chance 51..55
+    gtop = label_y + TINY_H // 2              # dotted scale line through the label's middle row (26)
     # Scale: wettest hour rounded up to a whole mm, at least 1 mm (drizzle stays small)
     mx = max(1, math.ceil(max(h[1] for h in hours)))
     lab = str(mx)
-    p.tiny(GRAPH_X0 - 2 - p.tiny_w(lab), label_y, lab, W_RAIN_HEAVY)
-    p.tiny(GRAPH_X0 - 2 - p.tiny_w('0'), base + 1 - TINY_H // 2, '0', p.dim)   # centred on the baseline
-    for x in range(GRAPH_X0, GRAPH_X0 + len(hours) * GRAPH_PITCH - 2, 2):
+    gx0 = RAIN_GRAPH_X0
+    p.tiny(max(X0, gx0 - 2 - p.tiny_w(lab)), label_y, lab, W_RAIN_HEAVY)   # 10+ mm/h: closer to the bars
+    p.tiny(gx0 - 2 - p.tiny_w('0'), base + 1 - TINY_H // 2, '0', p.dim)   # centred on the baseline
+    for x in range(gx0, gx0 + (len(hours) - 1) * GRAPH_PITCH + 7, 2):
         p.px(x, gtop, p.dim)                 # dotted line at the scale value
     for k, (_, mm, prob, _) in enumerate(hours):
-        x0 = GRAPH_X0 + k * GRAPH_PITCH
+        x0 = gx0 + k * GRAPH_PITCH
         hgt = round(min(mm, mx) / mx * (base - gtop))    # a bar at the scale value ends just under the line
         if mm > 0 and hgt == 0:
             hgt = 1
@@ -471,7 +488,7 @@ def _weather_page_rain(p: _WeatherPainter, hours, X0: int, X1: int, TOP: int) ->
             p.px(x, base + 1, p.dim)
             for y in range(base + 8 - ph, base + 8):
                 p.px(x, y, W_CHANCE)
-    _hour_labels(p, hours)
+    _hour_labels(p, hours, gx0)
 
 
 def _weather_page_temp(p: _WeatherPainter, hours, days, X0: int, X1: int, TOP: int) -> None:
@@ -484,7 +501,8 @@ def _weather_page_temp(p: _WeatherPainter, hours, days, X0: int, X1: int, TOP: i
     x = p.rtext(X1, TOP, hi, W_HOT)
     x = p.rtext(x - 5, TOP, '-', p.dim)
     p.rtext(x - 5, TOP, _deg(round(tmin)), W_COLD)
-    gtop, gbot = TOP + 12, TOP + 36          # dot centres 27..51
+    gx0 = TEMP_GRAPH_X0
+    gtop, gbot = TOP + 12, TOP + 38          # dot centres 26..52
     span = max(3.0, tmax - tmin)
     lo = (tmin + tmax) / 2 - span / 2
 
@@ -499,10 +517,10 @@ def _weather_page_temp(p: _WeatherPainter, hours, days, X0: int, X1: int, TOP: i
                 continue
             off_h = (t - start).total_seconds() / 3600
             if 0 <= off_h < len(hours):
-                x = GRAPH_X0 + round(off_h * GRAPH_PITCH) + 3
+                x = gx0 + round(off_h * GRAPH_PITCH) + 3
                 for y in range(gtop - 2, gbot + 3, 2):
                     p.px(x, y, col)
-    pts = [(GRAPH_X0 + k * GRAPH_PITCH + 3, ty(h[3]), h[3]) for k, h in enumerate(hours) if h[3] is not None]
+    pts = [(gx0 + k * GRAPH_PITCH + 3, ty(h[3]), h[3]) for k, h in enumerate(hours) if h[3] is not None]
     for (xa, ya, _), (xb, yb, _) in zip(pts, pts[1:]):
         n = max(abs(xb - xa), abs(yb - ya), 1)
         for i in range(n + 1):
@@ -514,12 +532,12 @@ def _weather_page_temp(p: _WeatherPainter, hours, days, X0: int, X1: int, TOP: i
         col = tuple(round(a[c] + (b[c] - a[c]) * f2) for c in range(3))
         for dx, dy in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):
             p.px(x + dx, y + dy, col)
-    _hour_labels(p, hours)
+    _hour_labels(p, hours, gx0)
 
 
 def _weather_page_days(p: _WeatherPainter, days, X0: int, TOP: int) -> None:
     for i, d in enumerate(days):
-        cx = X0 + i * 25 + 11
+        cx = X0 + 12 + i * 25                 # centres 13..113, even margins
         name = W_DAY_NAMES[d['date'].weekday()]
         p.text(cx - p.measure(name) // 2, TOP, name, W_WHITE if i == 0 else W_AMBER)
         p.icon(cx - ICON_SIZE // 2, TOP + 10, d.get('kind') or 'cloudy')

@@ -87,7 +87,7 @@ Test run:
 ```bash
 cd /home/<user>/departure-board
 sudo .venv/bin/python matrix_departure_board.py \
-    --limit 4 --brightness 40 --gpio-mapping adafruit-hat
+    --brightness 40 --gpio-mapping adafruit-hat
 ```
 
 Stop with Ctrl+C.
@@ -151,7 +151,7 @@ sudo systemctl restart departure-board.service
 --stop <name>          Stop to start on (default: first stop in locations.json)
 --locations <file>     Locations file (default: locations.json in the repo)
 --dest <name>          Optional exact destination filter
---limit N              Number of departures (default 4)
+--limit N              Departures per page (default 5)
 --refresh SEC          Refresh interval in seconds (default 30)
 --brightness 0-100     Panel brightness during the day (default 40)
 --night-brightness N   Panel brightness during night hours (default: same as --brightness)
@@ -198,7 +198,10 @@ cp locations.example.json locations.json
 
 - `stop`: station name as transport.opendata.ch knows it.
 - `header` (optional): header text, default is the stop name.
-- `dest` (optional): only show departures ending at this station.
+- `dest` (optional): turns the screen into a table of the next 4 direct trains to this station
+  (train such as `IC3`, scheduled departure with any delay in brackets, platform; a changed
+  platform shows in red). Trains with stops count, as do trains continuing beyond it; no
+  changes of train. `transport` is ignored for these screens.
 - `transport` (optional): e.g. `["train"]`; default tram + train (everything with `--all`).
 - `name`, `lat`, `lon`: weather city label and coordinates (decimal degrees).
 - `pickups` (optional): screensaver reminders, shown as `Reminder: Trash` (several on one
@@ -213,7 +216,8 @@ Changes take effect after restarting the service.
 ## Rotary Encoder (Optional)
 
 A rotary encoder can cycle among predefined stops. Each detent advances to the next stop;
-button press toggles the departure page (on weather screens: the next of 5 weather pages).
+button press shows the next of 3 departure pages (5 departures each; on weather screens: the next
+of 5 weather pages; a direct-trains screen has just one). Dots in the header show which page is on screen.
 Double-click enters the game menu, so leave a short pause between presses when paging.
 **Long-press (~3 seconds) triggers a clean shutdown** — see the section below.
 
@@ -289,8 +293,9 @@ times) while a fresh fetch runs in the background; only stops not seen recently 
 departures (late night) the list is simply empty and is re-checked once per `--refresh`.
 
 Each stationboard row from transport.opendata.ch is ~7-8 KB of JSON (it carries the full
-pass list), so the board asks for only `2 * --limit + 4` rows per tram stop (~120 KB) and
-seven times that for screens with a destination filter, which is applied client-side.
+pass list), so the board asks for only `3 * --limit + 4` rows per tram stop (~110-210 KB) and
+48 train rows (~230 KB) for a direct-trains screen, whose pass lists are checked client-side
+for the destination.
 Both API clients keep one HTTPS connection alive across fetches to skip the TLS handshake.
 Server time is ~1.1 s per request regardless of size, so that is the floor.
 
@@ -303,7 +308,7 @@ encoder, the screensaver, or a minute without input returns to page 1.
 | Page | Content |
 |---|---|
 | 1 Now | icon, current temperature, today's high/low, feels-like, wind (km/h + direction), gusts; `Rain 6h 0.5mm 100%` = total rain over the next 6 hours and the highest hourly chance of rain; the strip below has one cell per hour of those 6, height = chance |
-| 2 Details | sunrise → sunset, humidity, dew point, pressure (hPa), today's max UV, hours of sunshine today, air quality (European AQI: good / fair / mid / poor / bad) |
+| 2 Details | sunrise → sunset, humidity, dew point, pressure (hPa), today's max UV, hours of sunshine today, air quality (European AQI: good / fair / mid / poor / bad), moon phase (picture + % lit), pollen (the worst plant now and none / low / mid / high) |
 | 3 Rain 12h | hourly rain bars (the number on the left is the mm in one hour at the dotted line through it; a whole number, at least 1 mm so drizzle stays small) and the chance of rain as grey bars below |
 | 4 Temp 12h | hourly temperature curve; dotted vertical line at sunset (dark) / sunrise (yellow) |
 | 5 Next days | 5 days: icon, high, low, rain total in whole mm (`<1mm` = a trace, dim `0` = dry) |

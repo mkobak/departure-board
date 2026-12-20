@@ -7,7 +7,7 @@ import fetch_departures as fd
 
 from .font import ADV_WIDTH, BITMAP, CHAR_H, CHAR_SPACING, CHAR_W, DESCENDERS, LINE_SPACING
 from .constants import (
-    BOARD_MARGIN, DEST_MINS_GAP, LINE_ID_DEST_GAP, MIN_IDENT_CHARS, RIGHT_MARGIN,
+    BOARD_MARGIN, DEST_MINS_GAP, LINE_ID_DEST_GAP, MIN_IDENT_CHARS,
 )
 
 
@@ -98,13 +98,11 @@ class Renderer:
                 dest = fd.BAHNHOF_PATTERN.sub('Bhf', dest)
             mins = int(r.get('mins') or 0)
             # width budgeting with variable advance
+            # Same geometry as drawing.draw_frame: content from BOARD_MARGIN to
+            # cols-1-BOARD_MARGIN, the apostrophe in the last column, the minutes before it.
             ident_w = self.measure('X' * ident_col_chars)
-            digits = str(mins)
-            digits_w = self.measure(digits)
-            apostrophe_w = self.glyph_width("'")
-            inner_width = self.cols - 2 * BOARD_MARGIN
-            total_minutes_w = digits_w + CHAR_SPACING + apostrophe_w + RIGHT_MARGIN
-            digits_start_x = BOARD_MARGIN + inner_width - total_minutes_w
+            apostrophe_x = self.cols - BOARD_MARGIN - self.glyph_width("'")
+            digits_start_x = apostrophe_x - CHAR_SPACING - self.measure(str(mins))
             dest_start_x = BOARD_MARGIN + ident_w + LINE_ID_DEST_GAP
             max_dest_w = digits_start_x - DEST_MINS_GAP - dest_start_x
             if max_dest_w < 0:

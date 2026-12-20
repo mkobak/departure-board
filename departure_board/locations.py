@@ -19,8 +19,10 @@ Format:
   ]
 }
 stops:   "stop" is the transport.opendata.ch station name. Optional: "header" (text in
-         the header, default = stop), "dest" (only departures ending there),
-         "transport" (list such as ["tram", "train"]; default tram + train, all with --all).
+         the header, default = stop), "dest" (turns the screen into a table of the next
+         direct trains to that station, also ones that continue beyond it; "transport" is
+         then ignored), "transport" (list such as ["tram", "train"]; default tram + train,
+         all with --all).
 weather: "name" is shown in the header; "lat"/"lon" in decimal degrees.
 pickups: optional screensaver reminders ("Reminder: Trash") from 20:00 the evening
          before until 09:00 on the day. Either "weekdays" (Mon..Sun) or "every_days"

@@ -6,6 +6,7 @@ European air-quality index comes from a second, hourly-cached request.
 """
 from __future__ import annotations
 
+import math
 import time
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
@@ -22,7 +23,7 @@ AQI_MAX_AGE_S = 3600
 AQI_KEEP_S = 6 * 3600
 
 _SESSION: Optional["requests.Session"] = None
-_AQI_CACHE: Dict[Tuple[float, float], Tuple[float, Optional[int]]] = {}
+_AQI_CACHE: Dict[Tuple[float, float], Tuple[float, Dict[str, Any]]] = {}
 
 
 def _session() -> "requests.Session":
@@ -373,7 +374,7 @@ def fetch_weather(lat: float, lon: float, timeout: float = 6.0) -> WeatherData:
         tmax=today.get('tmax'),
         hours=_parse_hourly(j.get('hourly') or {}),
         days=days,
-        aqi=_air_quality(lat, lon, timeout),
+        **_air_quality(lat, lon, timeout),
     )
 
 
@@ -419,8 +420,38 @@ def _parse_daily(d: Dict[str, Any]) -> List[Dict[str, Any]]:
     return out
 
 
-def _air_quality(lat: float, lon: float, timeout: float) -> Optional[int]:
-    """European AQI (0 = clean air), cached per location; None if unavailable."""
+# Pollen (grains/m³) from the same air-quality API (CAMS, Europe only, 0 out of season).
+# Per plant: (display name, start of low, mid, high), roughly MeteoSwiss's bands.
+POLLEN_TYPES = {
+    'alder_pollen': ('Alder', 1, 10, 70),
+    'birch_pollen': ('Birch', 1, 10, 70),
+    'grass_pollen': ('Grass', 1, 20, 50),
+    'mugwort_pollen': ('Mugw.', 1, 10, 50),
+    'ragweed_pollen': ('Ragw.', 1, 6, 11),
+}
+POLLEN_WORDS = ['none', 'low', 'mid', 'high']
+
+
+def pollen_level(current: Dict[str, Any]) -> Optional[Tuple[str, int]]:
+    """(plant, level 0-3) of the worst pollen now; ('Pollen', 0) when there is none,
+    None when the API sent no pollen values at all."""
+    best: Optional[Tuple[int, float, str]] = None
+    for key, (name, *bands) in POLLEN_TYPES.items():
+        v = _num(current.get(key))
+        if v is None:
+            continue
+        level = sum(1 for b in bands if v >= b)
+        rank = (level, v / bands[-1], name)
+        if best is None or rank > best:
+            best = rank
+    if best is None:
+        return None
+    return (best[2], best[0]) if best[0] > 0 else ('Pollen', 0)
+
+
+def _air_quality(lat: float, lon: float, timeout: float) -> Dict[str, Any]:
+    """{'aqi': European AQI (0 = clean air), 'pollen': pollen_level()}, cached per
+    location; values are None if unavailable."""
     key = (lat, lon)
     now = time.time()
     cached = _AQI_CACHE.get(key)
@@ -428,16 +459,31 @@ def _air_quality(lat: float, lon: float, timeout: float) -> Optional[int]:
         return cached[1]
     try:
         r = _session().get('https://air-quality-api.open-meteo.com/v1/air-quality',
-                           params={'latitude': lat, 'longitude': lon, 'current': 'european_aqi', 'timezone': TZ},
+                           params={'latitude': lat, 'longitude': lon, 'timezone': TZ,
+                                   'current': 'european_aqi,' + ','.join(POLLEN_TYPES)},
                            timeout=_split_timeout(timeout))
         r.raise_for_status()
-        value = _int((r.json().get('current') or {}).get('european_aqi'))
+        cur = r.json().get('current') or {}
+        value = {'aqi': _int(cur.get('european_aqi')), 'pollen': pollen_level(cur)}
         _AQI_CACHE[key] = (now, value)
         return value
     except Exception:  # noqa: BLE001 - air quality is optional
         if cached and now - cached[0] < AQI_KEEP_S:
             return cached[1]
-        return None
+        return {'aqi': None, 'pollen': None}
+
+
+# Mean synodic month and a known new moon (2000-01-06 18:14 UTC).
+SYNODIC_DAYS = 29.530588853
+_NEW_MOON_TS = 947182440.0
+
+
+def moon_phase(ts: Optional[float] = None) -> Tuple[float, float]:
+    """(age in days since new moon, lit fraction 0..1). Good to a few hours, plenty
+    for a phase picture. Waxing while age < half a synodic month."""
+    ts = time.time() if ts is None else ts
+    age = ((ts - _NEW_MOON_TS) / 86400.0) % SYNODIC_DAYS
+    return age, (1 - math.cos(2 * math.pi * age / SYNODIC_DAYS)) / 2
 
 
 def hours_from(weather: Optional[WeatherData], now: datetime, n: int) -> List[HourSlot]:

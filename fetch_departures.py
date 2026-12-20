@@ -35,7 +35,7 @@ STOP = "Zürich, Central"
 DESTINATION_FILTER: Optional[str] = None
 
 # Number of departures to fetch
-LIMIT = 4
+LIMIT = 5
 # Departures closer than this are dropped (not reachable in time).
 MIN_MINS = 3
 
@@ -146,6 +146,68 @@ def fetch_stationboard(
     # which already reflects delays when prognosis is present. Sorting by 'mins' avoids
     # inversions like 4' appearing below 5' when a separate 'delay' is added to the key.
     rows.sort(key=lambda r: r.get("mins", 0))
+    return rows
+
+
+def _train_label(category: str, number: str) -> str:
+    """Train name as shown on station boards: 'IC3', 'IR37', 'S3'. Long-distance trains
+    without a line number (ICE, TGV, EC) carry their train number instead ('000373'),
+    which nobody reads, so those show just the category."""
+    category, number = category.strip(), number.strip()
+    if number.isdigit() and (len(number) >= 4 or number.startswith("0")):
+        return category
+    return f"{category}{number}"
+
+
+def fetch_direct_trains(
+    station: str,
+    dest: str,
+    limit: int = 48,
+    timeout: float | Tuple[float, float] = 10.0,
+) -> List[Dict[str, Any]]:
+    """Return upcoming trains from `station` that stop at `dest` without a change of
+    train (non-stop or with stops, also trains that continue beyond `dest`).
+
+    Uses the stationboard and checks each train's list of stops. The connections API
+    would be smaller, but it leaves out slower direct trains that leave at the same time
+    as a faster one. Each row: line ('IC3'), dep (scheduled 'HH:MM'), delay (minutes),
+    plat, plat_changed, dest (final destination), mins, dep_ts (expected departure, POSIX).
+    Trains closer than MIN_MINS are dropped, same as fetch_stationboard.
+    """
+    params: Dict[str, Any] = {"station": station, "limit": limit, "transportations[]": ["train"]}
+    ca = _default_ca_bundle()
+    r = _session().get(API_URL, params=params, timeout=timeout, verify=ca if ca else True)
+    r.raise_for_status()
+    want = _normalize(dest)
+    rows: List[Dict[str, Any]] = []
+    for j in r.json().get("stationboard", []):
+        stops = [((p.get("station") or {}).get("name") or "") for p in (j.get("passList") or [])[1:]]
+        if not any(_normalize(n) == want for n in stops):
+            continue
+        stop = j.get("stop", {}) or {}
+        prog = stop.get("prognosis") or {}
+        try:
+            planned = datetime.fromisoformat(stop["departure"].replace("Z", "+00:00"))
+            expected = datetime.fromisoformat((prog.get("departure") or stop["departure"]).replace("Z", "+00:00"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        delay = stop.get("delay")
+        if delay is None:
+            delay = int(round((expected - planned).total_seconds() / 60))
+        plat = (stop.get("platform") or "").strip()
+        new_plat = (prog.get("platform") or "").strip()
+        rows.append({
+            "line": _train_label(j.get("category") or "", j.get("number") or ""),
+            "dep": planned.strftime("%H:%M"),
+            "delay": max(0, int(delay or 0)),
+            "plat": new_plat or plat,
+            "plat_changed": bool(new_plat and plat and new_plat != plat),
+            "dest": j.get("to") or "",
+            "mins": int((expected - datetime.now(expected.tzinfo)).total_seconds() // 60),
+            "dep_ts": expected.timestamp(),
+        })
+    rows = [r for r in rows if r["mins"] >= MIN_MINS]
+    rows.sort(key=lambda r: r["dep_ts"])
     return rows
 
 
