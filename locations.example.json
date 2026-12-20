@@ -7,5 +7,9 @@
   "weather": [
     {"name": "Basel", "lat": 47.5596, "lon": 7.5886},
     {"name": "Zürich", "lat": 47.3769, "lon": 8.5417}
+  ],
+  "pickups": [
+    {"label": "Trash", "weekdays": ["Mon", "Thu"]},
+    {"label": "Paper", "every_days": 14, "anchor": "2026-01-07"}
   ]
 }

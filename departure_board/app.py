@@ -51,13 +51,15 @@ from .drawing import (
     fit_screensaver_line, _start_telegram_poller,
 )
 from .audio import AudioPlayer
-from .reminders import reminder_lines, reminders_version
+from .reminders import reminder_lines, reminders_version, set_pickups
 from .brightness import is_night, check_visibility, screensaver_color, darkest_amber, darkest_red, pwm_level
 
 
 def run_loop(opts: argparse.Namespace):
-    stop_cfg, weather_cfg, loc_path = load_locations(getattr(opts, 'locations', None))
-    print(f"[locations] {len(stop_cfg)} stops, {len(weather_cfg)} weather locations from {loc_path}", file=sys.stderr)
+    stop_cfg, weather_cfg, pickup_cfg, loc_path = load_locations(getattr(opts, 'locations', None))
+    set_pickups(pickup_cfg)
+    print(f"[locations] {len(stop_cfg)} stops, {len(weather_cfg)} weather locations, "
+          f"{len(pickup_cfg)} pickup reminders from {loc_path}", file=sys.stderr)
     if not opts.stop and stop_cfg:
         opts.stop = stop_cfg[0]['stop']
     if not MATRIX_AVAILABLE:

@@ -1,7 +1,9 @@
-"""Pickup reminders shown on the screensaver (compost / trash / cardboard).
+"""Pickup reminders shown on the screensaver (e.g. compost / trash / cardboard).
 
 A reminder is active from REMINDER_START_HOUR on the evening before a pickup
-until REMINDER_END_HOUR on the pickup day itself.
+until REMINDER_END_HOUR on the pickup day itself. The schedule itself is personal
+and comes from the "pickups" section of locations.json (see locations.py), passed
+in with set_pickups() at startup.
 
 This module is stdlib-only so it can be unit-tested without the matrix library.
 """
@@ -20,25 +22,28 @@ REMINDER_START_HOUR = 20
 # ... until this hour on the pickup day (exclusive).
 REMINDER_END_HOUR = 9
 
-# Python weekday numbering: Mon=0, Tue=1, Wed=2, Thu=3, Fri=4, Sat=5, Sun=6
-COMPOST_DAYS = {3}        # every Thursday
-TRASH_DAYS = {1, 4}       # every Tuesday and Friday
+# Pickup rules, in display order. Each is either
+#   {'label': 'Trash', 'weekdays': {1, 4}}                        (Mon=0 ... Sun=6), or
+#   {'label': 'Cardboard', 'every_days': 28, 'anchor': date(...)}  (anchor = a known pickup day)
+_pickups: List[Dict[str, object]] = []
 
-# Cardboard: every 4th Wednesday. Anchor on a known pickup date.
-CARDBOARD_ANCHOR = date(2026, 9, 9)
-CARDBOARD_PERIOD_DAYS = 28
+
+def set_pickups(rules: List[Dict[str, object]]) -> None:
+    """Install the pickup schedule (from locations.load_locations)."""
+    global _pickups
+    _pickups = list(rules)
 
 
 def pickups_on(day: date) -> List[str]:
     """Return the pickup labels for the given calendar day (may be empty)."""
     labels: List[str] = []
-    wd = day.weekday()
-    if wd in COMPOST_DAYS:
-        labels.append("Compost")
-    if wd in TRASH_DAYS:
-        labels.append("Trash")
-    if (day - CARDBOARD_ANCHOR).days % CARDBOARD_PERIOD_DAYS == 0:
-        labels.append("Cardboard")
+    for rule in _pickups:
+        if 'weekdays' in rule:
+            hit = day.weekday() in rule['weekdays']  # type: ignore[operator]
+        else:
+            hit = (day - rule['anchor']).days % int(rule['every_days']) == 0  # type: ignore[operator]
+        if hit:
+            labels.append(str(rule['label']))
     return labels
 
 

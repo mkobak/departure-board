@@ -29,7 +29,7 @@ departure-board/
 │   ├── renderer.py              # Text measurement, layout, draw helpers
 │   ├── font.py                  # Shared 5x7 bitmap font
 │   ├── constants.py             # Layout constants
-│   ├── reminders.py             # Pickup reminder schedule (compost/trash/cardboard)
+│   ├── reminders.py             # Pickup + custom reminders on the screensaver
 │   ├── brightness.py            # Night dimming schedule + LED visibility check
 │   ├── weather.py               # Open-Meteo weather integration
 │   ├── locations.py             # Loads stops / weather cities from locations.json
@@ -171,10 +171,10 @@ sudo systemctl restart departure-board.service
 Advanced tuning, encoder, screensaver, and Telegram options are available.
 Run `python matrix_departure_board.py --help` for the full list.
 
-## Locations (Stops and Weather Cities)
+## Locations (Stops, Weather Cities and Pickups)
 
-The stops and weather cities are personal, so they live in `locations.json` in the repo
-root, which git ignores. Start from the template:
+The stops, weather cities and pickup reminders are personal, so they live in
+`locations.json` in the repo root, which git ignores. Start from the template:
 
 ```bash
 cp locations.example.json locations.json
@@ -188,6 +188,10 @@ cp locations.example.json locations.json
   ],
   "weather": [
     {"name": "Zürich", "lat": 47.3769, "lon": 8.5417}
+  ],
+  "pickups": [
+    {"label": "Trash", "weekdays": ["Mon", "Thu"]},
+    {"label": "Paper", "every_days": 14, "anchor": "2026-01-07"}
   ]
 }
 ```
@@ -197,6 +201,9 @@ cp locations.example.json locations.json
 - `dest` (optional): only show departures ending at this station.
 - `transport` (optional): e.g. `["train"]`; default tram + train (everything with `--all`).
 - `name`, `lat`, `lon`: weather city label and coordinates (decimal degrees).
+- `pickups` (optional): screensaver reminders, shown as `Reminder: Trash` (several on one
+  day are joined with ` + `, in file order). Each has a `label` and either `weekdays`
+  (`Mon` … `Sun`) or `every_days` plus `anchor`, a known pickup date (`YYYY-MM-DD`).
 
 Turning the encoder goes through all stops, then all weather cities, in file order. The
 board starts on the first stop (or `--stop`). Without `locations.json` it falls back to
@@ -319,15 +326,11 @@ clock, jumping to a new random spot every minute.
 
 **Pickup reminders.** From 20:00 on the evening before a pickup until 09:00 on the pickup
 day, the screensaver adds a `Reminder: …` line on the bottom text row. It shifts left/right
-each minute and the clock stays clear of it. The schedule lives in
-[departure_board/reminders.py](departure_board/reminders.py):
-
-- Compost: every Thursday
-- Trash: every Tuesday and Friday
-- Cardboard: every 4th Wednesday, anchored on 2026-09-09 (`CARDBOARD_ANCHOR`, 28-day period)
-
-Edit the constants there to change days, hours or the cardboard anchor date. To check the
-layout at any time of day run with `--force-reminder "Reminder: Cardboard" --screensaver-timeout 6`.
+each minute and the clock stays clear of it. The schedule is personal, so it lives in the
+`pickups` section of the git-ignored `locations.json` (see [Locations](#locations-stops-weather-cities-and-pickups)).
+The hours are `REMINDER_START_HOUR` / `REMINDER_END_HOUR` in
+[departure_board/reminders.py](departure_board/reminders.py). To check the layout at any
+time of day run with `--force-reminder "Reminder: Trash" --screensaver-timeout 6`.
 
 **Custom reminders via Telegram.** Text the bot `!reminder <hours> <text>`, e.g.
 `!reminder 12 take breakfast`, and the screensaver shows `Reminder: Take breakfast` for the

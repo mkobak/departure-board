@@ -12,18 +12,26 @@ Format:
   ],
   "weather": [
     {"name": "Zürich", "lat": 47.3769, "lon": 8.5417}
+  ],
+  "pickups": [
+    {"label": "Trash", "weekdays": ["Mon", "Thu"]},
+    {"label": "Paper", "every_days": 14, "anchor": "2026-01-07"}
   ]
 }
 stops:   "stop" is the transport.opendata.ch station name. Optional: "header" (text in
          the header, default = stop), "dest" (only departures ending there),
          "transport" (list such as ["tram", "train"]; default tram + train, all with --all).
 weather: "name" is shown in the header; "lat"/"lon" in decimal degrees.
+pickups: optional screensaver reminders ("Reminder: Trash") from 20:00 the evening
+         before until 09:00 on the day. Either "weekdays" (Mon..Sun) or "every_days"
+         with "anchor" (a known pickup date, YYYY-MM-DD). Listed in file order.
 Screens appear in this order when turning the encoder: all stops, then all weather.
 """
 from __future__ import annotations
 
 import json
 import sys
+from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -62,8 +70,39 @@ def _weather(raw: Any) -> List[Dict[str, Any]]:
     return out
 
 
-def load_locations(path: Optional[str] = None) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Path]:
-    """Return (stops, weather, file used). Falls back to the example file with a warning."""
+_WEEKDAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
+
+
+def _pickups(raw: Any) -> List[Dict[str, Any]]:
+    out = []
+    for i, r in enumerate(raw or []):
+        label = str((r or {}).get('label') or '').strip()
+        if not label:
+            raise ValueError(f"pickups[{i}] has no 'label'")
+        if 'weekdays' in r:
+            days = set()
+            for d in r['weekdays'] or []:
+                key = str(d).strip().lower()[:3]
+                if key not in _WEEKDAYS:
+                    raise ValueError(f"pickups[{i}]: unknown weekday {d!r} (use Mon..Sun)")
+                days.add(_WEEKDAYS.index(key))
+            out.append({'label': label, 'weekdays': days})
+        elif 'every_days' in r:
+            try:
+                every = int(r['every_days'])
+                anchor = date.fromisoformat(str(r['anchor']))
+            except (KeyError, TypeError, ValueError):
+                raise ValueError(f"pickups[{i}] needs 'every_days' (number) and 'anchor' (YYYY-MM-DD)") from None
+            if every <= 0:
+                raise ValueError(f"pickups[{i}]: 'every_days' must be positive")
+            out.append({'label': label, 'every_days': every, 'anchor': anchor})
+        else:
+            raise ValueError(f"pickups[{i}] needs 'weekdays' or 'every_days' + 'anchor'")
+    return out
+
+
+def load_locations(path: Optional[str] = None) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], Path]:
+    """Return (stops, weather, pickups, file used). Falls back to the example file with a warning."""
     p = Path(path).expanduser() if path else DEFAULT_PATH
     if not p.exists():
         if path:
@@ -76,4 +115,4 @@ def load_locations(path: Optional[str] = None) -> Tuple[List[Dict[str, Any]], Li
     stops, weather = _stops(data.get('stops')), _weather(data.get('weather'))
     if not stops and not weather:
         raise ValueError(f"{p} defines no stops and no weather locations")
-    return stops, weather, p
+    return stops, weather, _pickups(data.get('pickups')), p
