@@ -1,4 +1,5 @@
 {
+  "home": {"weather": "Zürich", "stop": "Zürich, Central"},
   "stops": [
     {"stop": "Zürich, Central"},
     {"stop": "Basel, Marktplatz"},

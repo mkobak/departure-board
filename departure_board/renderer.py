@@ -72,30 +72,33 @@ class Renderer:
             full += 1
         return full
 
+    def ident_and_dest(self, r: Dict[str, Any], origin: str) -> Tuple[str, int, str]:
+        """Line label, its column width in characters, and the destination text.
+
+        Trams show the line number (2-char column); trains and others the category
+        letters (max 3, 3-char column). The destination loses a leading '<city>, ' of the
+        stop's own city and 'Bahnhof' becomes 'Bhf'; an explicit '_dest_override' wins.
+        """
+        cat = (r.get('category') or '').strip().upper()
+        num = (r.get('number') or '').strip()
+        if cat in {'T', 'TRAM'} and num:
+            ident_display, ident_col_chars = num, MIN_IDENT_CHARS
+        else:
+            letters = ''.join(ch for ch in cat if ch.isalpha()).upper() or cat[:3].upper()
+            ident_display, ident_col_chars = letters[:3], 3
+        dest_override = r.get('_dest_override')
+        if dest_override:
+            dest = str(dest_override)
+        else:
+            dest_raw = (r.get('dest') or '').replace('\n', ' ')
+            dest = fd._strip_same_city(dest_raw, fd._station_city(origin))
+            dest = fd.BAHNHOF_PATTERN.sub('Bhf', dest)
+        return ident_display, ident_col_chars, dest
+
     def prepare_rows(self, rows: List[Dict[str, Any]], origin: str, cap: int) -> List[Dict[str, str]]:
         out: List[Dict[str, str]] = []
         for r in rows[:cap]:
-            cat = (r.get('category') or '').strip().upper()
-            num = (r.get('number') or '').strip()
-            # Identifier column logic:
-            # - Trams: show numeric part only, 2-char column (right-aligned if 1 digit)
-            # - Trains/others: show category letters only (strip digits), max 3 chars, 3-char column right-aligned
-            if cat in {'T', 'TRAM'} and num:
-                ident_display = num
-                ident_col_chars = MIN_IDENT_CHARS
-            else:
-                letters = ''.join(ch for ch in cat if ch.isalpha()).upper() or cat[:3].upper()
-                ident_display = letters[:3]
-                ident_col_chars = 3
-            station_city = fd._station_city(origin)
-            # Allow an explicit destination override (e.g., platform label)
-            dest_override = r.get('_dest_override')
-            if dest_override:
-                dest = str(dest_override)
-            else:
-                dest_raw = (r.get('dest') or '').replace('\n', ' ')
-                dest = fd._strip_same_city(dest_raw, station_city)
-                dest = fd.BAHNHOF_PATTERN.sub('Bhf', dest)
+            ident_display, ident_col_chars, dest = self.ident_and_dest(r, origin)
             mins = int(r.get('mins') or 0)
             # width budgeting with variable advance
             # Same geometry as drawing.draw_frame: content from BOARD_MARGIN to

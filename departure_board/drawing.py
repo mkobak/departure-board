@@ -248,7 +248,8 @@ class _WeatherPainter:
 # --- Direct trains table --------------------------------------------------------
 # For a stop screen with a destination: the next direct trains as a small timetable
 # (train, scheduled departure + delay, platform) under a dim column-header row.
-TRAIN_ROWS = 4
+TRAIN_ROWS = 4         # per page
+TRAIN_PAGES = 2
 TRAIN_COL_DEP = 34     # x of the departure column
 TRAIN_HEAD_Y = CONTENT_TOP   # column-header row
 TRAIN_ROW0_Y = 25      # first train row (2 blank rows under the 'p' of 'Departure')
@@ -257,7 +258,7 @@ TRAIN_PITCH = 10       # rows at 25, 35, 45, 55
 
 def draw_train_frame(off, matrix, renderer: Renderer, rows: List[Dict[str, Any]], header_text: str,
                      now_text: Optional[str] = None, audio_warning: bool = False,
-                     loading_phase: Optional[int] = None, night: bool = False):
+                     loading_phase: Optional[int] = None, night: bool = False, page: int = 0, pages: int = 1):
     """Draw the direct-trains table (rows from fetch_departures.fetch_direct_trains).
 
     Delays are shown in brackets after the scheduled time, a changed platform in red.
@@ -266,7 +267,7 @@ def draw_train_frame(off, matrix, renderer: Renderer, rows: List[Dict[str, Any]]
     p = _WeatherPainter(off, renderer, night)
     X0, X1 = BOARD_MARGIN, content_x1(renderer)
     now_txt = now_text if now_text is not None else datetime.now().strftime('%H:%M')
-    _draw_header(p, header_text, now_txt)
+    _draw_header(p, header_text, now_txt, pages, page, dots=loading_phase is None)
 
     gleis_w = p.measure('Gleis')
     gleis_cx = X1 - gleis_w // 2            # platforms centred under 'Gleis'
@@ -287,6 +288,91 @@ def draw_train_frame(off, matrix, renderer: Renderer, rows: List[Dict[str, Any]]
                 p.text(x + 4, y, f"(+{delay})", W_HOT)
             plat = str(row.get('plat') or '-')
             p.text(gleis_cx - (p.measure(plat) - 1) // 2, y, plat, W_HOT if row.get('plat_changed') else W_AMBER)
+
+    if audio_warning:
+        _overlay_audio_warning(off, renderer)
+    return matrix.SwapOnVSync(off)
+
+
+# --- Home screen ----------------------------------------------------------------------
+# Everything at a glance: date and clock, the current weather of one city with the rain
+# of the next 6 hours, and the next departures from one stop in each direction.
+HOME_RAIN_X0 = 70       # rain block: label/amount on top, 6 hourly chance cells under it
+HOME_DEP_Y = (38, 50)   # the two direction rows
+
+
+def home_directions(rows: List[Dict[str, Any]], n: int = 2, per: int = 2) -> List[List[Dict[str, Any]]]:
+    """Group departures (sorted by time) by line + destination, in order of the first
+    departure: the next `per` departures of the first `n` directions."""
+    groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for r in rows:
+        key = ((r.get('category') or '') + (r.get('number') or ''), r.get('dest') or '')
+        if key not in groups and len(groups) >= n:
+            continue
+        groups.setdefault(key, [])
+        if len(groups[key]) < per:
+            groups[key].append(r)
+    return list(groups.values())
+
+
+def draw_home_frame(off, matrix, renderer: Renderer, rows: List[Dict[str, Any]], origin: str,
+                    weather: Optional[WeatherData], now_text: Optional[str] = None, audio_warning: bool = False,
+                    loading_phase: Optional[int] = None, now: Optional[datetime] = None, night: bool = False):
+    """Draw the home screen (rows: departures from `origin`, sorted by time)."""
+    off.Fill(0, 0, 0)
+    r = renderer
+    p = _WeatherPainter(off, r, night)
+    now = now or datetime.now()
+    X0, X1 = BOARD_MARGIN, content_x1(r)
+    date_txt = f"{W_DAY_NAMES[now.weekday()]} {now.day}.{now.month}."   # Sun 20.12.
+    _draw_header(p, date_txt, now_text if now_text is not None else now.strftime('%H:%M'))
+
+    # Weather: icon, temperature at double size, rain over the next 6 hours
+    w = weather or WeatherData()
+    p.icon(X0, CONTENT_TOP, w.get('kind') or 'cloudy')
+    p.text(X0 + ICON_SIZE + 4, CONTENT_TOP, _deg(w.get('now_temp')), W_AMBER, scale=2)
+    hours = hours_from(weather, now, 6)
+    p.text(HOME_RAIN_X0, CONTENT_TOP, 'Rain', p.dim)
+    if hours:
+        mm = sum(h[1] for h in hours)
+        probs = [h[2] or 0 for h in hours]
+        if mm < 0.05 and max(probs) < 20:
+            p.rtext(X1, CONTENT_TOP, 'dry', W_AMBER)
+        else:
+            p.rtext(X1, CONTENT_TOP, f"{mm:.1f}mm", W_RAIN_HEAVY)
+        base = CONTENT_TOP + ICON_SIZE - 1            # baseline level with the icon's bottom row
+        pitch = (X1 - HOME_RAIN_X0 + 1 + 3) // 6      # 10: cells 7 wide, 3 apart
+        for k, h in enumerate(hours[:6]):
+            x0 = HOME_RAIN_X0 + k * pitch
+            hgt = round((h[2] or 0) / 100 * 5)
+            for x in range(x0, x0 + pitch - 3):
+                p.px(x, base, p.dim)
+                for y in range(base - hgt, base):
+                    p.px(x, y, W_CHANCE)
+    else:
+        p.rtext(X1, CONTENT_TOP, '--', W_RAIN_HEAVY)
+
+    # Dotted separator, then one row per direction: line, destination, next two departures
+    for x in range(X0, X1 + 1, 2):
+        p.px(x, 33, p.dim)
+    if loading_phase is not None and not rows:
+        _draw_spinner(off, r.cols // 2, 47, loading_phase, W_AMBER)
+    else:
+        t_w = p.measure("88'")
+        col2 = X1                                    # right edge of the second departure
+        col1 = X1 - t_w - 6                          # right edge of the first one
+        for y, group in zip(HOME_DEP_Y, home_directions(rows)):
+            ident, ident_chars, dest = r.ident_and_dest(group[0], origin)
+            ident_w = p.measure('X' * ident_chars)
+            p.text(X0 + ident_w - p.measure(ident), y, ident, W_AMBER)
+            dx = X0 + ident_w + LINE_ID_DEST_GAP
+            while dest and dx + p.measure(dest) > col1 - t_w - 4:
+                dest = dest[:-1]
+            p.text(dx, y, dest.rstrip(), W_AMBER)
+            for right, dep, col in zip((col1, col2), group, (W_AMBER, p.dim)):
+                ax = right - p.measure("'") + 1
+                p.text(ax, y, "'", col)
+                p.rtext(ax - CHAR_SPACING - 1, y, str(int(dep.get('mins') or 0)), col)
 
     if audio_warning:
         _overlay_audio_warning(off, renderer)

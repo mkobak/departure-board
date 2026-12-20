@@ -45,7 +45,7 @@ from .games.breakout import (
 )
 from .drawing import (
     draw_frame, draw_weather_frame, draw_train_frame, draw_screensaver_frame, WEATHER_PAGES,
-    draw_board_menu_frame, draw_brightness_frame,
+    draw_board_menu_frame, draw_brightness_frame, draw_home_frame, TRAIN_PAGES,
     DEPARTURE_PAGES, TRAIN_ROWS,
     draw_telegram_frame, draw_menu_frame, draw_username_frame,
     draw_shutdown_frame,
@@ -61,9 +61,9 @@ from .settings import load_settings, save_setting
 
 
 def run_loop(opts: argparse.Namespace):
-    stop_cfg, weather_cfg, pickup_cfg, loc_path = load_locations(getattr(opts, 'locations', None))
+    stop_cfg, weather_cfg, pickup_cfg, home_cfg, loc_path = load_locations(getattr(opts, 'locations', None))
     set_pickups(pickup_cfg)
-    print(f"[locations] {len(stop_cfg)} stops, {len(weather_cfg)} weather locations, "
+    print(f"[locations] {'home screen, ' if home_cfg else ''}{len(stop_cfg)} stops, {len(weather_cfg)} weather locations, "
           f"{len(pickup_cfg)} pickup reminders from {loc_path}", file=sys.stderr)
     if not opts.stop and stop_cfg:
         opts.stop = stop_cfg[0]['stop']
@@ -95,10 +95,17 @@ def run_loop(opts: argparse.Namespace):
             'transportations': transport if transport is not None else default_transport,
             # With a destination the screen is a table of the next direct trains there
             'dest_filter': dest,
-            'pages': 1 if dest else DEPARTURE_PAGES,
+            'pages': TRAIN_PAGES if dest else DEPARTURE_PAGES,
             'page_rows': TRAIN_ROWS if dest else opts.limit,
         }
     screens: List[Dict[str, Any]] = []
+    # Home screen first: weather of one city + next departures from one stop per direction.
+    # Fetched like a stop (its departures), plus the city's weather when that is stale.
+    if home_cfg:
+        home_screen = _make_stop_screen(home_cfg['stop'], 'Home')
+        home_screen.update({'type': 'home', 'pages': 1, 'page_rows': 99, 'city': home_cfg['weather']['name'],
+                            'lat': home_cfg['weather']['lat'], 'lon': home_cfg['weather']['lon']})
+        screens.append(home_screen)
     # A --stop that isn't in the locations file gets its own screen in front
     if opts.stop and not any(sc['stop'] == opts.stop and not sc['dest'] for sc in stop_cfg):
         screens.append(_make_stop_screen(opts.stop))
@@ -115,10 +122,11 @@ def run_loop(opts: argparse.Namespace):
 
     # --- Simplified State Machine --------------------------------------------------
     # Initial active screen index (prefer the one matching --stop without dest filter)
-    try:
-        current_index = next(i for i, sc in enumerate(screens) if sc.get('origin') == opts.stop and sc.get('dest_filter') is None)
-    except StopIteration:
-        current_index = 0
+    # (the home screen, if there is one, always comes first)
+    current_index = 0
+    if not home_cfg:
+        current_index = next((i for i, sc in enumerate(screens)
+                              if sc.get('origin') == opts.stop and sc.get('dest_filter') is None), 0)
     active_screen = screens[current_index]
     # Display rows currently shown (page slice) and the full fetched list for current screen
     departures: List[Dict[str, Any]] = []          # current page slice to render
@@ -323,6 +331,8 @@ def run_loop(opts: argparse.Namespace):
         last_interaction = time.time()
         if screensaver_active:
             screensaver_active = False
+            if home_cfg and current_index != 0:
+                _show_screen(0)  # waking up shows the home screen
             _refresh_departure_mins()  # show correct minutes right away, not the pre-sleep ones
             display_dirty = True
             schedule_fetch(0.0)  # then refresh departures from the API
@@ -688,9 +698,12 @@ def run_loop(opts: argparse.Namespace):
         schedule_fetch(0.0)
 
     def _accept_rotation(direction: int):
+        _show_screen((current_index + (1 if direction > 0 else -1)) % len(screens))
+
+    def _show_screen(index: int):
         nonlocal current_index, active_screen, departures, departures_all, page_toggle, force_first_page, display_dirty
         nonlocal weather_page
-        current_index = (current_index + (1 if direction > 0 else -1)) % len(screens)
+        current_index = index
         active_screen = screens[current_index]
         page_toggle = 0  # reset to first page on stop change
         weather_page = 0
@@ -1240,11 +1253,12 @@ def run_loop(opts: argparse.Namespace):
         read_timeout = max(2.5, timeout)
         dest_filter = screen.get('dest_filter')
         if dest_filter:
-            # Direct trains: 48 stationboard rows (~230 KB) hold about 8-10 trains to a
-            # big destination; a few spares let departed trains drop off between fetches.
-            rows = fd.fetch_direct_trains(screen['origin'], dest_filter, limit=48,
+            # Direct trains: 64 stationboard rows (~300 KB) hold about 12 trains to a big
+            # destination, enough for both pages plus spares that let departed trains drop
+            # off between fetches.
+            rows = fd.fetch_direct_trains(screen['origin'], dest_filter, limit=64,
                                           timeout=(connect_timeout, read_timeout))
-            return rows[:TRAIN_ROWS + 4]
+            return rows[:TRAIN_ROWS * TRAIN_PAGES + 4]
         # DEPARTURE_PAGES pages of opts.limit rows plus a few spares. The transport filter
         # is applied server-side, so little over-fetch is needed.
         fetch_size = opts.limit * DEPARTURE_PAGES + 4
@@ -1390,6 +1404,15 @@ def run_loop(opts: argparse.Namespace):
                         # fetch was dropped (start_fetch ignores requests while in flight),
                         # so fetch the new screen right away.
                         schedule_fetch(0.0)
+                    if screen_snapshot.get('type') == 'home':
+                        key = screen_snapshot['city']
+                        w_entry = weather_cache.get(key)
+                        if w_entry is None or (time.time() - w_entry['ts']) >= 600:
+                            try:
+                                weather_cache[key] = {'data': fetch_weather_for_screen(screen_snapshot), 'ts': time.time()}
+                                display_dirty = True
+                            except Exception as we:  # noqa: BLE001
+                                print(f"[weather] fetch error for {key} (home): {we}", file=sys.stderr)
             except Exception as e:  # noqa: BLE001
                 print(f"[fetch] Error fetching departures for '{screen_snapshot.get('header','?')}': {e}", file=sys.stderr)
                 # Quick retry with exponential backoff (cap 60s); also slightly increase timeout
@@ -1768,13 +1791,16 @@ def run_loop(opts: argparse.Namespace):
             if weather_page and (now - last_interaction) >= WEATHER_PAGE_IDLE_S:
                 weather_page = 0  # back to the first weather page after a minute without input
                 display_dirty = True
-            if active_screen.get('type') == 'weather':
+            if active_screen.get('type') in ('weather', 'home'):
                 w_entry = weather_cache.get(f"{active_screen['city']}")
                 w_data = w_entry['data'] if w_entry else None
                 w_stale = (w_entry is None) or ((now - w_entry['ts']) >= 600)
                 if w_stale and not fetch_in_flight and not next_scheduled_fetch and time_is_synchronized():
                     schedule_fetch(0.0)
-                loading = (w_data is None) and (fetch_in_flight or bool(next_scheduled_fetch))
+                if active_screen['type'] == 'weather':
+                    loading = (w_data is None) and (fetch_in_flight or bool(next_scheduled_fetch))
+                else:
+                    loading = (not departures) and (fetch_in_flight or bool(next_scheduled_fetch))
             else:
                 loading = (not departures) and (fetch_in_flight or bool(next_scheduled_fetch))
             if loading:
@@ -1790,8 +1816,11 @@ def run_loop(opts: argparse.Namespace):
                 phase = spinner_phase if loading else None
                 if active_screen.get('type') == 'weather':
                     offscreen = draw_weather_frame(offscreen, matrix, renderer, active_screen['header'], w_data, now_text=now_txt_override, audio_warning=_audio_warning_active(), loading_phase=phase, page=weather_page, night=_label_night())
+                elif active_screen.get('type') == 'home':
+                    offscreen = draw_home_frame(offscreen, matrix, renderer, departures, active_screen['origin'], w_data, now_text=now_txt_override, audio_warning=_audio_warning_active(), loading_phase=phase, night=_label_night())
                 elif active_screen.get('dest_filter'):
-                    offscreen = draw_train_frame(offscreen, matrix, renderer, departures, active_screen['header'], now_text=now_txt_override, audio_warning=_audio_warning_active(), loading_phase=phase, night=_label_night())
+                    offscreen = draw_train_frame(offscreen, matrix, renderer, departures, active_screen['header'], now_text=now_txt_override, audio_warning=_audio_warning_active(), loading_phase=phase, night=_label_night(),
+                                                 page=0 if force_first_page else page_toggle, pages=active_screen.get('pages', 1))
                 else:
                     offscreen = draw_frame(offscreen, matrix, renderer, departures, active_screen['header'], active_screen['city_ref'], now_text=now_txt_override, audio_warning=_audio_warning_active(), loading_phase=phase,
                                           page=0 if force_first_page else page_toggle, pages=active_screen.get('pages', DEPARTURE_PAGES), night=_label_night())

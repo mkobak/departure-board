@@ -172,9 +172,9 @@ sudo systemctl restart departure-board.service
 Advanced tuning, encoder, screensaver, and Telegram options are available.
 Run `python matrix_departure_board.py --help` for the full list.
 
-## Locations (Stops, Weather Cities and Pickups)
+## Locations (Home Screen, Stops, Weather Cities and Pickups)
 
-The stops, weather cities and pickup reminders are personal, so they live in
+The home screen, stops, weather cities and pickup reminders are personal, so they live in
 `locations.json` in the repo root, which git ignores. Start from the template:
 
 ```bash
@@ -183,6 +183,7 @@ cp locations.example.json locations.json
 
 ```json
 {
+  "home": {"weather": "Zürich", "stop": "Zürich, Central"},
   "stops": [
     {"stop": "Zürich, Central"},
     {"stop": "Basel SBB", "header": "Basel → Zürich", "dest": "Zürich HB", "transport": ["train"]}
@@ -197,9 +198,16 @@ cp locations.example.json locations.json
 }
 ```
 
+- `home` (optional): the overview screen, first in the rotation. It shows the date and
+  clock, the current weather of the `weather` city (a `name` from the weather list: icon,
+  temperature, rain in the next 6 hours with the hourly chance as small bars, or `dry`) and,
+  for `stop`, one row per direction with the line, destination and the next two departures
+  (the second dimmer). The board starts on it and returns to it when waking from the
+  screensaver.
 - `stop`: station name as transport.opendata.ch knows it.
 - `header` (optional): header text, default is the stop name.
-- `dest` (optional): turns the screen into a table of the next 4 direct trains to this station
+- `dest` (optional): turns the screen into a table of the next direct trains to this station,
+  two pages of 4
   (train such as `IC3`, scheduled departure with any delay in brackets, platform; a changed
   platform shows in red). Trains with stops count, as do trains continuing beyond it; no
   changes of train. `transport` is ignored for these screens.
@@ -209,8 +217,8 @@ cp locations.example.json locations.json
   day are joined with ` + `, in file order). Each has a `label` and either `weekdays`
   (`Mon` … `Sun`) or `every_days` plus `anchor`, a known pickup date (`YYYY-MM-DD`).
 
-Turning the encoder goes through all stops, then all weather cities, in file order. The
-board starts on the first stop (or `--stop`). Without `locations.json` it falls back to
+Turning the encoder goes through the home screen, all stops, then all weather cities, in
+file order. The board starts on the home screen (without one: the first stop, or `--stop`). Without `locations.json` it falls back to
 the example file and logs a warning; `--locations <file>` points to another file.
 Changes take effect after restarting the service.
 
@@ -220,8 +228,8 @@ A rotary encoder with a push button controls everything:
 
 | Input | On the board | In a menu |
 |-------|--------------|-----------|
-| Turn | next / previous screen (stops, train table, weather cities) | move the selection / change the value |
-| Press | next page: 3 departure pages of 5, or the next of 5 weather pages (dots in the header show which) | open / confirm |
+| Turn | next / previous screen (home, stops, train table, weather cities) | move the selection / change the value |
+| Press | next page: 3 departure pages of 5, 2 train pages of 4, or the next of 5 weather pages (dots in the header show which) | open / confirm |
 | Hold ~1 s | open the menu | back to the board (also leaves a game; the score is saved) |
 
 Presses act when the button is released, so paging can be as fast as you like (there is

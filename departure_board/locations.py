@@ -6,6 +6,7 @@ format and is used when no local file exists.
 
 Format:
 {
+  "home": {"weather": "Zürich", "stop": "Zürich, Central"},
   "stops": [
     {"stop": "Zürich, Central"},
     {"stop": "Basel SBB", "header": "Basel → Zürich", "dest": "Zürich HB", "transport": ["train"]}
@@ -27,7 +28,10 @@ weather: "name" is shown in the header; "lat"/"lon" in decimal degrees.
 pickups: optional screensaver reminders ("Reminder: Trash") from 20:00 the evening
          before until 09:00 on the day. Either "weekdays" (Mon..Sun) or "every_days"
          with "anchor" (a known pickup date, YYYY-MM-DD). Listed in file order.
-Screens appear in this order when turning the encoder: all stops, then all weather.
+home:    optional overview screen, first in the rotation and shown at start and after
+         the screensaver: current weather of the "weather" entry with that name, and the
+         next departures from "stop" (any station name) in each direction.
+Screens appear in this order when turning the encoder: home, all stops, then all weather.
 """
 from __future__ import annotations
 
@@ -103,8 +107,22 @@ def _pickups(raw: Any) -> List[Dict[str, Any]]:
     return out
 
 
-def load_locations(path: Optional[str] = None) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], Path]:
-    """Return (stops, weather, pickups, file used). Falls back to the example file with a warning."""
+def _home(raw: Any, weather: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or not str(raw.get('stop') or '').strip() or not str(raw.get('weather') or '').strip():
+        raise ValueError("home needs 'weather' (a name from the weather list) and 'stop'")
+    name = str(raw['weather']).strip()
+    city = next((w for w in weather if w['name'] == name), None)
+    if city is None:
+        raise ValueError(f"home: weather {name!r} is not in the weather list")
+    return {'stop': str(raw['stop']).strip(), 'weather': city}
+
+
+def load_locations(path: Optional[str] = None) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]],
+                                                       Optional[Dict[str, Any]], Path]:
+    """Return (stops, weather, pickups, home or None, file used). Falls back to the
+    example file with a warning."""
     p = Path(path).expanduser() if path else DEFAULT_PATH
     if not p.exists():
         if path:
@@ -117,4 +135,4 @@ def load_locations(path: Optional[str] = None) -> Tuple[List[Dict[str, Any]], Li
     stops, weather = _stops(data.get('stops')), _weather(data.get('weather'))
     if not stops and not weather:
         raise ValueError(f"{p} defines no stops and no weather locations")
-    return stops, weather, _pickups(data.get('pickups')), p
+    return stops, weather, _pickups(data.get('pickups')), _home(data.get('home'), weather), p
