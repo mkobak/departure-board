@@ -1,5 +1,5 @@
 # Allow the departure-board service user to power off the Pi without a
-# password. Required by the long-press-to-shutdown feature in app.py.
+# password. Required by Shut down in the board menu (app.py).
 #
 # Install to /etc/sudoers.d/ with mode 440. Validate with `visudo -c` first.
 # Example:

@@ -20,7 +20,6 @@ departure-board/
 ├── matrix_departure_board.py    # Entry point (thin wrapper)
 ├── fetch_departures.py          # Transport API client
 ├── rotary_encoder.py            # Rotary encoder driver
-├── demo_board.py                # Tkinter simulator (no Pi needed)
 ├── locations.example.json       # Template for locations.json (your stops + weather cities, git-ignored)
 │
 ├── departure_board/             # Main application package
@@ -46,6 +45,8 @@ departure-board/
 │
 ├── departure-board.service      # systemd unit file
 ├── install_on_pi.sh             # Automated Pi setup script
+├── update_on_pi.sh              # Pull + restart on the Pi (refreshes the installed unit)
+├── deploy.sh                    # From your computer: copy locations.json, run update_on_pi.sh
 ├── requirements.txt             # Python dependencies
 └── .env.example                 # Telegram bot credentials template
 ```
@@ -131,20 +132,28 @@ sudo systemctl disable --now departure-board.service
 
 ## Updating
 
-After pulling new code:
+From your computer (commits pushed to GitHub first; the Pi pulls from there):
 
 ```bash
-cd /home/<user>/departure-board
-git pull
-.venv/bin/pip install -r requirements.txt --upgrade
-sudo systemctl restart departure-board.service
+./deploy.sh
 ```
 
-> **Note:** If you installed the service by **copying** (not symlinking), you must also re-copy and reload:
-> ```bash
-> sudo cp departure-board.service /etc/systemd/system/departure-board.service
-> sudo systemctl daemon-reload && sudo systemctl restart departure-board.service
-> ```
+It copies the git-ignored `locations.json` to the Pi and runs `update_on_pi.sh` there over
+ssh. The Pi's address is `PI_HOST`, from the environment or a `PI_HOST=user@host.local` line
+in a local `.env` (git-ignored). It warns about uncommitted or unpushed work, which the Pi
+would not get.
+
+On the Pi itself:
+
+```bash
+~/departure-board/update_on_pi.sh
+```
+
+It pulls, updates the venv when `requirements.txt` changed, and refreshes the installed
+systemd unit when `departure-board.service` changed (`install_on_pi.sh` copies it to
+`/etc/systemd/system`, so a pull alone would not; it shows the difference and asks first).
+Then it restarts the service and prints the log since the restart, or the last
+lines if the service did not come up.
 
 ## Command Line Options
 
@@ -303,18 +312,25 @@ Pass `--enc-poll` if interrupts fail or you need deterministic polling.
 python tools/encoder_debug.py --clk 10 --dt 9 --sw 11
 ```
 
-## Loading Indicator & Fetch Size
+## Loading, Offline & Fetch Size
 
 While the board waits for data (after a stop change, on wake from the screensaver, at boot,
 or on a weather screen with nothing cached) it shows a small rotating circle in the middle
 of the content area. Each stop's last list is remembered for 10 minutes, so switching back
 to a recently viewed stop shows it immediately (minutes recomputed from the stored departure
 times) while a fresh fetch runs in the background; only stops not seen recently get the spinner. It disappears as soon as the fetch lands; if a stop legitimately has no
-departures (late night) the list is simply empty and is re-checked once per `--refresh`.
+departures (late night) the screen says `No departures` (`No direct trains` on a train
+table) and is re-checked once per `--refresh`, without the spinner.
+
+**Offline.** When fetches have failed for 2 minutes with no success in between, the clock
+in the header turns red. The departures on screen keep counting down from their scheduled
+times and the weather shows the last data, so the red clock means "possibly outdated", not
+"wrong". Failed departure fetches are retried with a growing pause (up to 60 s), weather
+once a minute; the clock turns amber again with the first successful fetch.
 
 Each stationboard row from transport.opendata.ch is ~7-8 KB of JSON (it carries the full
 pass list), so the board asks for only `3 * --limit + 4` rows per tram stop (~110-210 KB) and
-48 train rows (~230 KB) for a direct-trains screen, whose pass lists are checked client-side
+64 train rows (~300 KB) for a direct-trains screen, whose pass lists are checked client-side
 for the destination.
 Both API clients keep one HTTPS connection alive across fetches to skip the TLS handshake.
 Server time is ~1.1 s per request regardless of size, so that is the floor.
@@ -352,7 +368,7 @@ clock, jumping to a new random spot every minute.
 **Pickup reminders.** From 20:00 on the evening before a pickup until 09:00 on the pickup
 day, the screensaver adds a `Reminder: …` line on the bottom text row. It shifts left/right
 each minute and the clock stays clear of it. The schedule is personal, so it lives in the
-`pickups` section of the git-ignored `locations.json` (see [Locations](#locations-stops-weather-cities-and-pickups)).
+`pickups` section of the git-ignored `locations.json` (see [Locations](#locations-home-screen-stops-weather-cities-and-pickups)).
 The hours are `REMINDER_START_HOUR` / `REMINDER_END_HOUR` in
 [departure_board/reminders.py](departure_board/reminders.py). To check the layout at any
 time of day run with `--force-reminder "Reminder: Trash" --screensaver-timeout 6`.
@@ -462,13 +478,6 @@ Pi OS. If `aplay` is missing, audio is silently disabled.
 ## Developer Mode (No Hardware)
 
 If `rgbmatrix` is not available, the script prints departures to stdout every cycle.
-
-To run the Tkinter GUI simulator on any machine (no Pi needed):
-
-```bash
-pip install requests
-python demo_board.py
-```
 
 ## Debug Tools
 

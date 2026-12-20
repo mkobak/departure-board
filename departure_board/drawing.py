@@ -14,8 +14,8 @@ import requests
 
 import fetch_departures as fd
 
-from .font import ADV_WIDTH, BITMAP, CHAR_H, CHAR_SPACING, CHAR_W, DESCENDERS, LINE_SPACING, TINY_FONT, TINY_H
-from .constants import (BOARD_MARGIN, CONTENT_TOP, DEPARTURE_PITCH, DEST_MINS_GAP, HEADER_Y,
+from .font import BITMAP, CHAR_H, CHAR_SPACING, DESCENDERS, LINE_SPACING, TINY_FONT, TINY_H
+from .constants import (BOARD_MARGIN, CONTENT_TOP, DEPARTURE_PITCH, HEADER_Y,
                         LINE_ID_DEST_GAP, RULE_Y)
 from .renderer import Renderer, make_draw_helpers
 from .weather import (ICON_COLORS, ICON_SIZE, POLLEN_WORDS, SYNODIC_DAYS, WEATHER_ICONS, WeatherData, aqi_word,
@@ -48,6 +48,11 @@ def _overlay_audio_warning(off, renderer: Renderer) -> None:
 SPINNER_RADIUS = 6
 SPINNER_DOTS = 12
 SPINNER_TAIL = 4
+
+
+def _draw_empty(p: '_WeatherPainter', y: int, text: str) -> None:
+    """A dim centred line for a list that is known to be empty (e.g. no trams at night)."""
+    p.text((p.r.cols - p.measure(text)) // 2, y, text, p.dim)
 
 
 def _draw_spinner(off, cx: int, cy: int, phase: int, color: Tuple[int, int, int]) -> None:
@@ -84,13 +89,13 @@ def content_x1(renderer: Renderer) -> int:
 
 
 def _draw_header(p: '_WeatherPainter', title: str, now_txt: str, pages: int = 1, page: int = 0,
-                 dots: bool = True) -> None:
-    """Shared header of the departure, train and weather screens: title left, page dots
-    (when pages > 1 and dots) and clock right, rule underneath. The title is cut to leave
-    at least 4 blank columns before the dots or the clock."""
+                 dots: bool = True, offline: bool = False) -> None:
+    """Shared header of the board screens: title left, page dots (when pages > 1 and dots)
+    and clock right, rule underneath. The title is cut to leave at least 4 blank columns
+    before the dots or the clock. offline: the clock turns red (updates keep failing)."""
     x0, x1 = BOARD_MARGIN, content_x1(p.r)
     time_x = x1 - p.measure(now_txt) + 1
-    p.text(time_x, HEADER_Y, now_txt, W_AMBER)
+    p.text(time_x, HEADER_Y, now_txt, W_OFFLINE if offline else W_AMBER)
     right = time_x
     if pages > 1 and dots:
         right = draw_page_dots(p.off, time_x - 7, HEADER_Y + 3, pages, page, W_AMBER, p.dim)
@@ -120,7 +125,8 @@ def departure_header_name(header_text: str, city_reference: str) -> str:
 
 
 def draw_frame(off, matrix, renderer: Renderer, rows: List[Dict[str, Any]], header_text: str, city_reference: str, now_text: Optional[str] = None, audio_warning: bool = False,
-               loading_phase: Optional[int] = None, page: int = 0, pages: int = 1, night: bool = False):
+               loading_phase: Optional[int] = None, page: int = 0, pages: int = 1, night: bool = False,
+               offline: bool = False):
     """Draw a complete departure frame.
 
     off: off-screen canvas (re-used each frame)
@@ -132,6 +138,8 @@ def draw_frame(off, matrix, renderer: Renderer, rows: List[Dict[str, Any]], head
     page, pages:   current departure page and page count, shown as dots in the
                    header when pages > 1 (hidden while loading)
     night:         use the brighter night shade for the unlit dots
+    offline:       updates keep failing: the clock is drawn in red
+    Without rows and not loading, 'No departures' is shown.
     """
     # Clear quickly using Fill (avoid per-pixel loops that cost CPU and can stutter PWM thread)
     off.Fill(0, 0, 0)
@@ -139,7 +147,9 @@ def draw_frame(off, matrix, renderer: Renderer, rows: List[Dict[str, Any]], head
     p = _WeatherPainter(off, r, night)
     now_txt = now_text if now_text is not None else datetime.now().strftime('%H:%M')
     _draw_header(p, departure_header_name(header_text, city_reference), now_txt, pages, page,
-                 dots=loading_phase is None)
+                 dots=loading_phase is None, offline=offline)
+    if not rows and loading_phase is None:
+        _draw_empty(p, CONTENT_TOP + 2 * DEPARTURE_PITCH, 'No departures')
 
     # Rows: line right-aligned in its column, destination, minutes + apostrophe ending at x1
     x0, x1 = BOARD_MARGIN, content_x1(r)
@@ -182,6 +192,7 @@ W_HOT = (255, 70, 30)
 W_COLD = (80, 160, 255)
 W_SUN = (255, 210, 0)
 W_SUNSET = (120, 90, 0)
+W_OFFLINE = (220, 0, 0)       # header clock while updates keep failing
 W_DAY_NAMES = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
 
 
@@ -258,7 +269,8 @@ TRAIN_PITCH = 10       # rows at 25, 35, 45, 55
 
 def draw_train_frame(off, matrix, renderer: Renderer, rows: List[Dict[str, Any]], header_text: str,
                      now_text: Optional[str] = None, audio_warning: bool = False,
-                     loading_phase: Optional[int] = None, night: bool = False, page: int = 0, pages: int = 1):
+                     loading_phase: Optional[int] = None, night: bool = False, page: int = 0, pages: int = 1,
+                     offline: bool = False):
     """Draw the direct-trains table (rows from fetch_departures.fetch_direct_trains).
 
     Delays are shown in brackets after the scheduled time, a changed platform in red.
@@ -267,7 +279,7 @@ def draw_train_frame(off, matrix, renderer: Renderer, rows: List[Dict[str, Any]]
     p = _WeatherPainter(off, renderer, night)
     X0, X1 = BOARD_MARGIN, content_x1(renderer)
     now_txt = now_text if now_text is not None else datetime.now().strftime('%H:%M')
-    _draw_header(p, header_text, now_txt, pages, page, dots=loading_phase is None)
+    _draw_header(p, header_text, now_txt, pages, page, dots=loading_phase is None, offline=offline)
 
     gleis_w = p.measure('Gleis')
     gleis_cx = X1 - gleis_w // 2            # platforms centred under 'Gleis'
@@ -278,7 +290,7 @@ def draw_train_frame(off, matrix, renderer: Renderer, rows: List[Dict[str, Any]]
         p.text(TRAIN_COL_DEP, TRAIN_HEAD_Y, 'Departure', p.dim)
         p.rtext(X1, TRAIN_HEAD_Y, 'Gleis', p.dim)
         if not rows:
-            p.text(X0, TRAIN_ROW0_Y, 'No direct trains', p.dim)
+            _draw_empty(p, TRAIN_ROW0_Y + TRAIN_PITCH, 'No direct trains')
         for i, row in enumerate(rows[:TRAIN_ROWS]):
             y = TRAIN_ROW0_Y + i * TRAIN_PITCH
             p.text(X0, y, str(row.get('line', '')), W_AMBER)
@@ -317,7 +329,8 @@ def home_directions(rows: List[Dict[str, Any]], n: int = 2, per: int = 2) -> Lis
 
 def draw_home_frame(off, matrix, renderer: Renderer, rows: List[Dict[str, Any]], origin: str,
                     weather: Optional[WeatherData], now_text: Optional[str] = None, audio_warning: bool = False,
-                    loading_phase: Optional[int] = None, now: Optional[datetime] = None, night: bool = False):
+                    loading_phase: Optional[int] = None, now: Optional[datetime] = None, night: bool = False,
+                    offline: bool = False):
     """Draw the home screen (rows: departures from `origin`, sorted by time)."""
     off.Fill(0, 0, 0)
     r = renderer
@@ -325,7 +338,7 @@ def draw_home_frame(off, matrix, renderer: Renderer, rows: List[Dict[str, Any]],
     now = now or datetime.now()
     X0, X1 = BOARD_MARGIN, content_x1(r)
     date_txt = f"{W_DAY_NAMES[now.weekday()]} {now.day}.{now.month}."   # Sun 20.12.
-    _draw_header(p, date_txt, now_text if now_text is not None else now.strftime('%H:%M'))
+    _draw_header(p, date_txt, now_text if now_text is not None else now.strftime('%H:%M'), offline=offline)
 
     # Weather: icon, temperature at double size, rain over the next 6 hours
     w = weather or WeatherData()
@@ -357,6 +370,8 @@ def draw_home_frame(off, matrix, renderer: Renderer, rows: List[Dict[str, Any]],
         p.px(x, 33, p.dim)
     if loading_phase is not None and not rows:
         _draw_spinner(off, r.cols // 2, 47, loading_phase, W_AMBER)
+    elif not rows:
+        _draw_empty(p, HOME_DEP_Y[0] + 6, 'No departures')
     else:
         t_w = p.measure("88'")
         col2 = X1                                    # right edge of the second departure
@@ -389,7 +404,7 @@ def _num_or_dash(v: Optional[int]) -> str:
 
 def draw_weather_frame(off, matrix, renderer: Renderer, header_text: str, weather: Optional[WeatherData], now_text: Optional[str] = None, audio_warning: bool = False,
                        loading_phase: Optional[int] = None, page: int = 0, now: Optional[datetime] = None,
-                       night: bool = False):
+                       night: bool = False, offline: bool = False):
     """Draw one of the WEATHER_PAGES weather pages for a city.
 
     loading_phase: when not None, draw only the header and a loading spinner
@@ -408,7 +423,7 @@ def draw_weather_frame(off, matrix, renderer: Renderer, header_text: str, weathe
     YMAX = r.rows - 1 - BOARD_MARGIN       # 62: last content row
 
     now_txt = now_text if now_text is not None else now.strftime('%H:%M')
-    _draw_header(p, header_text, now_txt, WEATHER_PAGES, page, dots=loading_phase is None)
+    _draw_header(p, header_text, now_txt, WEATHER_PAGES, page, dots=loading_phase is None, offline=offline)
 
     if loading_phase is not None:
         _draw_spinner(off, r.cols // 2, TOP + (r.rows - TOP) // 2, loading_phase, W_AMBER)
@@ -851,49 +866,14 @@ def draw_telegram_frame(off, matrix, renderer: Renderer, message: str):
     return matrix.SwapOnVSync(off)
 
 
-def draw_shutdown_frame(off, matrix, renderer: Renderer, progress: float, halting: bool = False):
-    """Draw a centered 'Shutting down' message with a hold-progress bar.
-
-    ``progress`` is clamped to [0.0, 1.0]; the bar fills as the button is held.
-    When ``halting=True`` (poweroff already triggered), text reads 'Goodbye'
-    and the bar is full so the user gets clear feedback before the panel dies.
-    """
+def draw_shutdown_frame(off, matrix, renderer: Renderer):
+    """Last frame before poweroff: 'Goodbye' and a hint to wait before unplugging."""
     off.Fill(0, 0, 0)
     _, draw_text, measure = make_draw_helpers(off, renderer)
     line_h = CHAR_H + LINE_SPACING
-
-    title = _normalize_for_display("Goodbye" if halting else "Shutting down")
-    sub = _normalize_for_display("hold to power off" if not halting else "Unplug when dark")
-
-    title_x = max(BOARD_MARGIN, (renderer.cols - measure(title)) // 2)
-    sub_x = max(BOARD_MARGIN, (renderer.cols - measure(sub)) // 2)
-
-    text_block_h = CHAR_H + line_h
-    bar_h = 4
-    gap = 4
-    total_h = text_block_h + gap + bar_h
-    y0 = max(BOARD_MARGIN, (renderer.rows - total_h) // 2)
-
-    draw_text(title_x, y0, title)
-    draw_text(sub_x, y0 + line_h, sub)
-
-    bar_y = y0 + text_block_h + gap
-    bar_w = renderer.cols - 2 * (BOARD_MARGIN + 2)
-    bar_x = BOARD_MARGIN + 2
-    p = max(0.0, min(1.0, progress))
-    filled = int(round(bar_w * p))
-    # Outline
-    for x in range(bar_w):
-        off.SetPixel(bar_x + x, bar_y, 80, 40, 0)
-        off.SetPixel(bar_x + x, bar_y + bar_h - 1, 80, 40, 0)
-    for y in range(bar_h):
-        off.SetPixel(bar_x, bar_y + y, 80, 40, 0)
-        off.SetPixel(bar_x + bar_w - 1, bar_y + y, 80, 40, 0)
-    # Fill
-    for x in range(filled):
-        for y in range(1, bar_h - 1):
-            off.SetPixel(bar_x + x, bar_y + y, 255, 140, 0)
-
+    y0 = (renderer.rows - CHAR_H - line_h) // 2
+    for i, text in enumerate(("Goodbye", "Unplug when dark")):
+        draw_text(max(BOARD_MARGIN, (renderer.cols - measure(text)) // 2), y0 + i * line_h, text)
     return matrix.SwapOnVSync(off)
 
 
@@ -967,7 +947,7 @@ def draw_menu_frame(off, matrix, renderer: Renderer, game_list: List[str], selec
     return matrix.SwapOnVSync(off)
 
 
-_MAX_VISIBLE_USERNAMES = 6
+MAX_VISIBLE_USERNAMES = 6
 
 
 def draw_username_frame(off, matrix, renderer: Renderer,
@@ -990,7 +970,7 @@ def draw_username_frame(off, matrix, renderer: Renderer,
         draw_text(cx(hint2), ENTRIES_START + line_h, hint2)
         return matrix.SwapOnVSync(off)
 
-    visible = username_list[scroll_offset: scroll_offset + _MAX_VISIBLE_USERNAMES]
+    visible = username_list[scroll_offset: scroll_offset + MAX_VISIBLE_USERNAMES]
     for i, name in enumerate(visible):
         abs_idx = scroll_offset + i
         prefix = "> " if abs_idx == selection else "  "
@@ -1000,8 +980,8 @@ def draw_username_frame(off, matrix, renderer: Renderer,
     # Scroll indicators at right edge
     if scroll_offset > 0:
         draw_text(renderer.cols - 6, ENTRIES_START, "^")
-    if scroll_offset + _MAX_VISIBLE_USERNAMES < len(username_list):
-        draw_text(renderer.cols - 6, ENTRIES_START + (_MAX_VISIBLE_USERNAMES - 1) * line_h, "v")
+    if scroll_offset + MAX_VISIBLE_USERNAMES < len(username_list):
+        draw_text(renderer.cols - 6, ENTRIES_START + (MAX_VISIBLE_USERNAMES - 1) * line_h, "v")
 
     return matrix.SwapOnVSync(off)
 

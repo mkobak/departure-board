@@ -1,11 +1,11 @@
 """Text measurement, row layout, and draw helper factory."""
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Dict, List, Tuple
 
 import fetch_departures as fd
 
-from .font import ADV_WIDTH, BITMAP, CHAR_H, CHAR_SPACING, CHAR_W, DESCENDERS, LINE_SPACING
+from .font import ADV_WIDTH, BITMAP, CHAR_SPACING, CHAR_W, DESCENDERS
 from .constants import (
     BOARD_MARGIN, DEST_MINS_GAP, LINE_ID_DEST_GAP, MIN_IDENT_CHARS,
 )
@@ -58,19 +58,6 @@ class Renderer:
             if i != len(text) - 1:
                 w += CHAR_SPACING
         return w
-
-    def rows_capacity(self, start_y: int) -> int:
-        """Compute number of departure rows fitting starting at start_y (baseline of first row).
-
-        Leaves a bottom BOARD_MARGIN row unused as border.
-        """
-        available = self.rows - start_y - BOARD_MARGIN
-        line_height = CHAR_H + LINE_SPACING
-        full = available // line_height
-        leftover = available - full * line_height
-        if leftover >= CHAR_H + 1:  # allow one more if glyph fits sans spacing fully
-            full += 1
-        return full
 
     def ident_and_dest(self, r: Dict[str, Any], origin: str) -> Tuple[str, int, str]:
         """Line label, its column width in characters, and the destination text.

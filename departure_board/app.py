@@ -28,8 +28,7 @@ try:
 except Exception:  # noqa: BLE001
     MATRIX_AVAILABLE = False
 
-from .font import CHAR_H, LINE_SPACING
-from .constants import BOARD_MARGIN, DEFAULT_COLS, DEFAULT_ROWS
+from .constants import DEFAULT_COLS, DEFAULT_ROWS
 from .renderer import Renderer
 from .weather import WeatherData, fetch_weather
 from .locations import load_locations
@@ -48,7 +47,7 @@ from .drawing import (
     draw_board_menu_frame, draw_brightness_frame, draw_home_frame, TRAIN_PAGES,
     DEPARTURE_PAGES, TRAIN_ROWS,
     draw_telegram_frame, draw_menu_frame, draw_username_frame,
-    draw_shutdown_frame,
+    draw_shutdown_frame, MAX_VISIBLE_USERNAMES,
     screensaver_random_pos, screensaver_reminder_pos, screensaver_bottom_reserved,
     fit_screensaver_line, _start_telegram_poller,
 )
@@ -135,7 +134,6 @@ def run_loop(opts: argparse.Namespace):
     force_first_page: bool = False                 # after a stop change, hold page 0 until next rotation
     weather_page: int = 0                          # weather screens: 0 now, 1 details, 2 rain, 3 temp, 4 days
     WEATHER_PAGE_IDLE_S: float = 60.0              # back to the first weather page after this long without input
-    rotation_alternate: int = 0                    # (legacy, unused with directional mode)
     last_fetch_time = 0.0                          # timestamp of last successful fetch
     next_scheduled_fetch = 0.0                     # when to fetch (rotation delay, periodic refresh)
     fetch_interval = max(15.0, float(opts.refresh))  # periodic refresh (>=15s)
@@ -148,8 +146,6 @@ def run_loop(opts: argparse.Namespace):
     last_button_event = 0.0                        # last button press time (to guard rotations after click)
     rotate_guard_after_button = 0.25               # seconds to ignore rotation after a click
     rotation_min_interval = float(getattr(opts, 'rotate_min_interval', 0.08))
-
-    rotation_queue: List[int] = []                 # accumulate raw deltas (optional future use)
     display_dirty: bool = True                       # redraw only when content changes
     last_rendered_minute: str = ''                   # track clock minute to detect changes
     screensaver_active: bool = False                 # whether screensaver is currently on
@@ -163,6 +159,7 @@ def run_loop(opts: argparse.Namespace):
     spinner_last_step: float = 0.0
     spinner_visible: bool = False
     screensaver_reminders: List[Tuple[str, Tuple[int, int]]] = []  # (text, (x, y)) bottom rows
+    logged_reminders: Optional[List[str]] = None     # last reminder lines written to the log
     last_reminders_version: int = -1                 # redraw at once when a custom reminder changes
     force_reminder: str = str(getattr(opts, 'force_reminder', '') or '')  # debug override
     # Night dimming: lower hardware brightness between night_start and night_end.
@@ -209,7 +206,6 @@ def run_loop(opts: argparse.Namespace):
     username_list: List[str] = load_usernames()
     username_index: int = 0
     username_scroll_offset: int = 0
-    _MAX_VISIBLE_USERNAMES = 6
     cached_high_scores: List[Dict[str, Any]] = []
     pregame_game: str = "Snake"  # which game the current pregame screen represents
 
@@ -307,6 +303,14 @@ def run_loop(opts: argparse.Namespace):
     dep_cache: Dict[str, Dict[str, Any]] = {}
     # keys -> {'rows': List[row], 'ts': float}
     DEP_CACHE_MAX_AGE_S: float = 600.0
+    WEATHER_MAX_AGE_S: float = 600.0          # refresh the weather of the shown city after this
+    WEATHER_RETRY_S: float = 60.0             # wait this long after a failed weather fetch
+    weather_retry_at: Dict[str, float] = {}   # city -> earliest next attempt after a failure
+    # Offline marker: the header clock turns red once fetches have failed for OFFLINE_AFTER_S
+    # without a success in between (shown data may be outdated; minutes still count down).
+    OFFLINE_AFTER_S: float = 120.0
+    failing_since: float = 0.0                # first failure since the last success (0 = fine)
+    drawn_offline: bool = False
 
     def _refresh_departure_mins():
         """Recompute minutes-to-departure locally from each row's absolute departure
@@ -409,8 +413,9 @@ def run_loop(opts: argparse.Namespace):
         cached_high_scores = load_high_scores("snake")
         display_dirty = True
 
-    def _exit_snake():
-        nonlocal game_mode, display_dirty
+    def _exit_game():
+        """'Exit' on a game-over screen (the score is already saved)."""
+        nonlocal game_mode, menu_username, display_dirty
         game_mode = "normal"
         menu_username = "User"
         display_dirty = True
@@ -690,13 +695,6 @@ def run_loop(opts: argparse.Namespace):
         cached_high_scores = load_high_scores("breakout")
         display_dirty = True
 
-    def _exit_breakout():
-        nonlocal game_mode, display_dirty
-        game_mode = "normal"
-        menu_username = "User"
-        display_dirty = True
-        schedule_fetch(0.0)
-
     def _accept_rotation(direction: int):
         _show_screen((current_index + (1 if direction > 0 else -1)) % len(screens))
 
@@ -821,8 +819,8 @@ def run_loop(opts: argparse.Namespace):
             direction = 1 if raw_delta > 0 else -1
             if username_list:
                 username_index = (username_index + direction) % len(username_list)
-                if username_index >= username_scroll_offset + _MAX_VISIBLE_USERNAMES:
-                    username_scroll_offset = username_index - _MAX_VISIBLE_USERNAMES + 1
+                if username_index >= username_scroll_offset + MAX_VISIBLE_USERNAMES:
+                    username_scroll_offset = username_index - MAX_VISIBLE_USERNAMES + 1
                 elif username_index < username_scroll_offset:
                     username_scroll_offset = username_index
             display_dirty = True
@@ -1028,7 +1026,7 @@ def run_loop(opts: argparse.Namespace):
             if snake_game_over_sel == 0:
                 _enter_snake()
             else:
-                _exit_snake()
+                _exit_game()
             return
         # Single click while snake active: ignored
         if game_mode == "snake":
@@ -1038,7 +1036,7 @@ def run_loop(opts: argparse.Namespace):
             if breakout_game_over_sel == 0:
                 _enter_breakout()
             else:
-                _exit_breakout()
+                _exit_game()
             return
         # Single click while breakout active: launch the ball if stuck, otherwise ignored
         if game_mode == "breakout":
@@ -1338,29 +1336,11 @@ def run_loop(opts: argparse.Namespace):
             _sync_locked_true = True
         return result
 
-    # Compute next :00 or :30 boundary timestamp (epoch seconds)
-    def next_half_minute_boundary(ts: float) -> float:
-        dt = datetime.fromtimestamp(ts)
-        sec = dt.second
-        if sec < 30:
-            target_sec = 30
-            target_min = dt.minute
-            target_hr = dt.hour
-        else:
-            target_sec = 0
-            # advance minute
-            target_min = (dt.minute + 1) % 60
-            target_hr = dt.hour + 1 if target_min == 0 else dt.hour
-        future = dt.replace(hour=target_hr % 24, minute=target_min, second=target_sec, microsecond=0)
-        # If hour rolled beyond day, let datetime handle day rollover by adding difference
-        return future.timestamp()
-
     # --- Initial fetch scheduling --------------------------------------------------
     schedule_fetch(0.0)  # fetch immediately on start
     next_periodic_refresh = time.time() + fetch_interval
     process_start_time = time.time()
     fetch_backoff = 1.0  # start very small on boot; ramp up with failures
-    last_time_sync_state = time_is_synchronized()
     # Background fetch control
     fetch_in_flight = False
     current_fetch_timeout = 2.5  # short initial timeout to avoid long stalls at boot
@@ -1374,6 +1354,7 @@ def run_loop(opts: argparse.Namespace):
         fetch_in_flight = True
         def _worker():
             nonlocal fetch_in_flight, departures, last_fetch_time, fetch_backoff, next_periodic_refresh, current_fetch_timeout, display_dirty
+            nonlocal failing_since
             try:
                 if screen_snapshot.get('type') == 'weather':
                     # Fetch and cache weather
@@ -1381,14 +1362,19 @@ def run_loop(opts: argparse.Namespace):
                     try:
                         w_new = fetch_weather_for_screen(screen_snapshot)
                         weather_cache[key] = {'data': w_new, 'ts': time.time()}
+                        weather_retry_at.pop(key, None)
+                        failing_since = 0.0
                         display_dirty = True
                     except Exception as we:  # noqa: BLE001
                         print(f"[weather] fetch error for {key}: {we}", file=sys.stderr)
+                        weather_retry_at[key] = time.time() + WEATHER_RETRY_S
+                        failing_since = failing_since or time.time()
                     # Keep departures untouched
                     last_fetch_time = time.time()
                     fetch_backoff = 5.0
                 else:
                     rows_local = fetch_rows(screen_snapshot, timeout=current_fetch_timeout)
+                    failing_since = 0.0
                     # Only apply if still on the same screen
                     dep_cache[screen_snapshot.get('header', '')] = {'rows': list(rows_local), 'ts': time.time()}
                     if screen_snapshot is active_screen or screen_snapshot.get('header') == active_screen.get('header'):
@@ -1407,14 +1393,17 @@ def run_loop(opts: argparse.Namespace):
                     if screen_snapshot.get('type') == 'home':
                         key = screen_snapshot['city']
                         w_entry = weather_cache.get(key)
-                        if w_entry is None or (time.time() - w_entry['ts']) >= 600:
+                        if ((w_entry is None or (time.time() - w_entry['ts']) >= WEATHER_MAX_AGE_S)
+                                and time.time() >= weather_retry_at.get(key, 0.0)):
                             try:
                                 weather_cache[key] = {'data': fetch_weather_for_screen(screen_snapshot), 'ts': time.time()}
                                 display_dirty = True
                             except Exception as we:  # noqa: BLE001
                                 print(f"[weather] fetch error for {key} (home): {we}", file=sys.stderr)
+                                weather_retry_at[key] = time.time() + WEATHER_RETRY_S
             except Exception as e:  # noqa: BLE001
                 print(f"[fetch] Error fetching departures for '{screen_snapshot.get('header','?')}': {e}", file=sys.stderr)
+                failing_since = failing_since or time.time()
                 # Quick retry with exponential backoff (cap 60s); also slightly increase timeout
                 elapsed = time.time() - process_start_time
                 # During the first 20s after boot, keep retries snappy (<= 2s)
@@ -1432,7 +1421,7 @@ def run_loop(opts: argparse.Namespace):
     offscreen = matrix.CreateFrameCanvas()
     # On very early boot, show real clock immediately in auto/skip modes; placeholder only in strict mode without sync
     initial_now = None if time_is_synchronized() else ("--:--" if ntp_wait_mode == 'strict' else None)
-    offscreen = draw_frame(offscreen, matrix, renderer, departures, active_screen['header'], active_screen['city_ref'], now_text=initial_now, audio_warning=_audio_warning_active())  # blank first frame, clears stale panel content
+    offscreen = draw_frame(offscreen, matrix, renderer, departures, active_screen['header'], active_screen['city_ref'], now_text=initial_now, audio_warning=_audio_warning_active(), loading_phase=0)  # first frame, clears stale panel content
     # Kick off the first fetch immediately if clock is usable
     if time_is_synchronized():
         start_fetch()
@@ -1540,7 +1529,7 @@ def run_loop(opts: argparse.Namespace):
                 shutdown_initiated = True
                 # Final frame so the user sees "Goodbye" before halt. Hold it long
                 # enough to read: systemd SIGTERMs us soon after poweroff is called.
-                offscreen = draw_shutdown_frame(offscreen, matrix, renderer, progress=1.0, halting=True)
+                offscreen = draw_shutdown_frame(offscreen, matrix, renderer)
                 time.sleep(1.5)
                 # sudo -n returns 1 immediately if a password would be required, so a
                 # missing sudoers rule is detected instead of leaving a stuck frame.
@@ -1613,8 +1602,11 @@ def run_loop(opts: argparse.Namespace):
                             ss_clock = ss_rem = None
                         offscreen = draw_screensaver_frame(offscreen, matrix, renderer, now_text=now_txt_override, pos=screensaver_pos, dim=ss_dim,
                                                            reminders=screensaver_reminders, clock_color=ss_clock, reminder_color=ss_rem)
-                        print(f"[screensaver] drew {current_minute} at {screensaver_pos}"
-                              + (f" reminders {screensaver_reminders}" if screensaver_reminders else ''), file=sys.stderr)
+                        # Log only when the reminder lines change (not every minute: SD card wear)
+                        rem_texts = [t for t, _ in screensaver_reminders]
+                        if rem_texts != logged_reminders:
+                            logged_reminders = rem_texts
+                            print(f"[screensaver] reminders: {rem_texts or 'none'}", file=sys.stderr)
                     except Exception as _ss_err:  # noqa: BLE001
                         import traceback
                         print(f"[screensaver] draw error: {_ss_err}", file=sys.stderr)
@@ -1768,7 +1760,6 @@ def run_loop(opts: argparse.Namespace):
             if next_scheduled_fetch and now >= next_scheduled_fetch:
                 if not time_is_synchronized():
                     schedule_fetch(min(5.0, fetch_backoff))
-                    last_time_sync_state = False
                     next_scheduled_fetch = 0.0
                 else:
                     start_fetch()
@@ -1794,15 +1785,24 @@ def run_loop(opts: argparse.Namespace):
             if active_screen.get('type') in ('weather', 'home'):
                 w_entry = weather_cache.get(f"{active_screen['city']}")
                 w_data = w_entry['data'] if w_entry else None
-                w_stale = (w_entry is None) or ((now - w_entry['ts']) >= 600)
-                if w_stale and not fetch_in_flight and not next_scheduled_fetch and time_is_synchronized():
+                # While updates are failing, retry every WEATHER_RETRY_S even with recent data,
+                # so the offline marker clears soon after the connection is back.
+                w_stale = (w_entry is None) or ((now - w_entry['ts']) >= WEATHER_MAX_AGE_S) or bool(failing_since)
+                if w_stale and now >= weather_retry_at.get(active_screen['city'], 0.0) \
+                        and not fetch_in_flight and not next_scheduled_fetch and time_is_synchronized():
                     schedule_fetch(0.0)
-                if active_screen['type'] == 'weather':
-                    loading = (w_data is None) and (fetch_in_flight or bool(next_scheduled_fetch))
-                else:
-                    loading = (not departures) and (fetch_in_flight or bool(next_scheduled_fetch))
+            pending = fetch_in_flight or bool(next_scheduled_fetch)
+            if active_screen.get('type') == 'weather':
+                loading = (w_data is None) and pending
             else:
-                loading = (not departures) and (fetch_in_flight or bool(next_scheduled_fetch))
+                # A recent fetch that found nothing shows 'No departures' instead of a spinner
+                # during each re-check.
+                c = dep_cache.get(active_screen.get('header', ''))
+                known_empty = c is not None and not c['rows'] and (now - c['ts']) < DEP_CACHE_MAX_AGE_S
+                loading = (not departures) and pending and not known_empty
+            offline = bool(failing_since) and (now - failing_since) >= OFFLINE_AFTER_S and now_txt_override is None
+            if offline != drawn_offline:
+                display_dirty = True
             if loading:
                 if now - spinner_last_step >= SPINNER_STEP_S:
                     spinner_last_step = now
@@ -1813,17 +1813,23 @@ def run_loop(opts: argparse.Namespace):
             spinner_visible = loading
             # Only redraw when something changed
             if display_dirty:
-                phase = spinner_phase if loading else None
+                common = dict(now_text=now_txt_override, audio_warning=_audio_warning_active(),
+                              loading_phase=spinner_phase if loading else None, night=_label_night(), offline=offline)
+                page = 0 if force_first_page else page_toggle
                 if active_screen.get('type') == 'weather':
-                    offscreen = draw_weather_frame(offscreen, matrix, renderer, active_screen['header'], w_data, now_text=now_txt_override, audio_warning=_audio_warning_active(), loading_phase=phase, page=weather_page, night=_label_night())
+                    offscreen = draw_weather_frame(offscreen, matrix, renderer, active_screen['header'], w_data,
+                                                   page=weather_page, **common)
                 elif active_screen.get('type') == 'home':
-                    offscreen = draw_home_frame(offscreen, matrix, renderer, departures, active_screen['origin'], w_data, now_text=now_txt_override, audio_warning=_audio_warning_active(), loading_phase=phase, night=_label_night())
+                    offscreen = draw_home_frame(offscreen, matrix, renderer, departures, active_screen['origin'], w_data,
+                                                **common)
                 elif active_screen.get('dest_filter'):
-                    offscreen = draw_train_frame(offscreen, matrix, renderer, departures, active_screen['header'], now_text=now_txt_override, audio_warning=_audio_warning_active(), loading_phase=phase, night=_label_night(),
-                                                 page=0 if force_first_page else page_toggle, pages=active_screen.get('pages', 1))
+                    offscreen = draw_train_frame(offscreen, matrix, renderer, departures, active_screen['header'],
+                                                 page=page, pages=active_screen.get('pages', 1), **common)
                 else:
-                    offscreen = draw_frame(offscreen, matrix, renderer, departures, active_screen['header'], active_screen['city_ref'], now_text=now_txt_override, audio_warning=_audio_warning_active(), loading_phase=phase,
-                                          page=0 if force_first_page else page_toggle, pages=active_screen.get('pages', DEPARTURE_PAGES), night=_label_night())
+                    offscreen = draw_frame(offscreen, matrix, renderer, departures, active_screen['header'],
+                                           active_screen['city_ref'], page=page,
+                                           pages=active_screen.get('pages', DEPARTURE_PAGES), **common)
+                drawn_offline = offline
                 last_rendered_minute = current_minute
                 display_dirty = False
             # No departures and nothing pending: fetch (e.g. time just became synchronized, or a

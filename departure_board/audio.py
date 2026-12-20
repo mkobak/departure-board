@@ -25,7 +25,7 @@ import sys
 import tempfile
 import wave
 from datetime import datetime
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 
 _SAMPLE_RATE = 22050
@@ -151,8 +151,6 @@ _BUILTIN_SOUNDS: Dict[str, "callable"] = {
                                        attack_s=0.002, release_s=0.005),
     'breakout_brick_4': lambda: _tone(620.0, 0.07, volume=0.55, shape='square',
                                        attack_s=0.002, release_s=0.005),
-    # Wall bounce: very short click. (Currently unused — kept for future opt-in.)
-    'breakout_wall': lambda: _tone(440.0, 0.02, volume=0.35, shape='square'),
     # Lose a life: descending warble.
     'breakout_lose_life': lambda: _concat(
         _tone(440.0, 0.10, volume=0.3, shape='square'),

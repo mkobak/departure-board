@@ -3,11 +3,10 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
 
-from ..font import BITMAP, CHAR_H, CHAR_SPACING, DESCENDERS, LINE_SPACING
+from ..font import CHAR_H, LINE_SPACING
 from ..constants import BOARD_MARGIN
 from ..renderer import Renderer, make_draw_helpers
 from ..drawing import _normalize_for_display
-from ..scores import load_high_scores
 
 
 def draw_pregame_frame(off, matrix, renderer: Renderer, high_scores: List[Dict[str, Any]]):
